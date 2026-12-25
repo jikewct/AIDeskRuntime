@@ -46,6 +46,8 @@ cargo test --workspace --locked
 首个测试验证 rc Ping/Pong 的固定协议字节及截断输入处理，详见 [测试说明](tests/remote-control/README.md)。
 第二步使用本机回环 Endpoint 验证真实 QUIC 建连、双方身份和 rc 消息往返，无公网 relay 依赖。
 第三步直接调用 rc 的 Node 库接口，验证启停、身份锁、同身份重启和损坏密钥处理。
+第四步通过真实连接码验证双 Node 的 Meet 信息交换、临时设备不落盘及对端离线检测，
+需要本机存在 rc 可公布的非回环 IPv4 网卡地址。
 
 ## rc 版本管理
 

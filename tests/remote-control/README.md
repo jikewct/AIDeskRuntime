@@ -57,5 +57,24 @@ cargo test -p aidesk-remote-control-tests --test rc_node_lifecycle --locked
 导出 Node、NodeOptions，并修正 macOS 非 desktop 构建的条件编译。
 这些 fork 改动需要提交到 rc fork，再更新父仓库的 submodule 指针，才能在新 clone 中复现。
 
+第四步验证两个真实 Node 的设备发现以外的连接流程，无须修改 rc 源码。
+
+```bash
+cargo test -p aidesk-remote-control-tests --test rc_node_connection --locked
+```
+
+- 分别启动使用独立密钥、名称和临时目录的 controller 与 host。
+- host 生成真实连接码，controller 导入连接码，通过 MeetHi/MeetWelcome 交换身份和设备信息。
+- 双方快照均须显示对方 ID、远端设备名、版本和直连在线状态。
+- 临时连接不自动成为已保存设备，双方 devices.txt 均不记录该对端。
+- host 正常停止后，controller 检测离线并继续响应本地查询。
+
+测试保留 host 发出的身份和 token，仅将连接码的地址候选限制为 IPv4。
+由于 rc 主动过滤回环候选，本步要求本机存在 rc 可公布的非回环 IPv4 网卡地址，
+不满足时明确失败。它通过本机网卡地址连接同一机器的另一 Node，
+关闭公共 relay 和 LAN 发现，不需要公网可达或第二台物理设备。
+连接和离线等待均有截止时间，失败后也停止两端并清理临时文件。
+本步覆盖 Node 的 Meet 协议请求响应，尚未覆盖终端执行、文件传输或通用 AIDesk RPC。
+
 根 workspace 的 default-members 排除此包，普通 cargo test 不运行这些测试。
 显式 cargo test --workspace 会包含此包。rc 升级、vendor 补丁或依赖更新时应运行本包。
