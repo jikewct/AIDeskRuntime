@@ -6,3 +6,4 @@
 device.key
 node-ipc.json
 .device-key-*
+.orca
