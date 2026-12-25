@@ -2,7 +2,7 @@
 
 AIDesk 的 Rust workspace，包含设备端 Runtime、账号后台和中继应用。
 已完成工程骨架、rc 库依赖接入、账号与设备服务，以及客户端 DeviceService。
-Runtime 已接入账号和设备管理 CLI；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。relay 入口仍为占位程序。
+Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`，以及远程命令 `exec` 和交互终端 `shell`；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。relay 入口仍为占位程序。
 第五阶段已接入设备签名心跳，并提供 [Docker Compose 一键部署与验收](deploy/README.md)。
 
 | 路径 | 用途 |
@@ -10,7 +10,7 @@ Runtime 已接入账号和设备管理 CLI；服务端提供 [网页管理后台
 | `apps/aidesk-runtime` | 设备端 Runtime 入口 |
 | `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
 | `apps/aidesk-relay` | 中继入口，依赖启用 server 功能的 rc-relay 库 |
-| `crates/aidesk-rc` | rc 库适配边界，后续实现 RcService |
+| `crates/aidesk-rc` | RcService，使用 DeviceService 身份管理嵌入式 Node 启停 |
 | `crates/aidesk-device` | HTTP 账号客户端、DeviceService 和会话存储，详见 [客户端说明](crates/aidesk-device/README.md) |
 | `tests/remote-control` | 独立 rc 兼容性测试包，其他第三方测试按项目另建目录 |
 | `third_party/remote-control` | rc fork 的 submodule，保留独立 workspace |
@@ -73,4 +73,5 @@ rc 自身的 profile 和 .cargo/config.toml 不会自动应用于本 workspace�
 
 当前通过 path 依赖使用 rc 的公共库。为生命周期测试，submodule 中已增加
 remote-control 的 library target 和 Node 最小公开接口，尚未完成 Node 与应用的全面解耦，
-文件和终端服务接口也尚未提取。fork 改动未提交时，父仓库的 submodule 指针无法保存这些源码改动。
+文件服务接口尚未提取。终端命令通过新增的 `embedded` feature 适配 AIDesk 身份和本地 IPC，
+未启用该 feature 时保留 rc 原有入口。fork 改动未提交时，父仓库的 submodule 指针无法保存这些源码改动。

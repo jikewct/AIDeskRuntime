@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 aidesk-device = { workspace = true, features = ["native-keyring"] }
+aidesk-rc = { path = "../../crates/aidesk-rc" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"

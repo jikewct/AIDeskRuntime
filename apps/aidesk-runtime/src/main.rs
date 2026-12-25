@@ -1,10 +1,13 @@
 use aidesk_device::{AuthClient, ClientConfig, DeviceMetadata, DeviceService, KeyringSessionStore};
+use aidesk_rc::RcService;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, sync::Arc};
 
+mod terminal;
+
 #[derive(Parser)]
-#[command(about = "AIDesk device client; networking Node startup is not yet wired")]
+#[command(about = "AIDesk device client and communication host")]
 struct Cli {
     #[arg(
         long,
@@ -37,6 +40,18 @@ enum Command {
     Devices,
     /// Initialize or show this Runtime's persistent device identity (no login required).
     Identity,
+    /// Run the communication node in the foreground (no login required).
+    Host {
+        /// Persistently authorize this controller endpoint ID (repeatable).
+        #[arg(long)]
+        allow: Vec<String>,
+    },
+    /// Run a command on a device belonging to the current account.
+    Exec(terminal::ExecArgs),
+    /// Open an interactive remote shell in this terminal.
+    Shell {
+        device_code: String,
+    },
     /// Keep reporting this device's presence every 30 seconds until Ctrl-C.
     Heartbeat {
         device_code: String,
@@ -63,9 +78,27 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    if matches!(&cli.command, Command::Exec(_) | Command::Shell { .. }) {
+        let prepared = runtime.block_on(terminal::prepare(&cli));
+        drop(runtime);
+        let code = match prepared.and_then(|prepared| terminal::run(cli.command, prepared)) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{error:#}");
+                255
+            }
+        };
+        std::process::exit(code);
+    }
+    runtime.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let mut config = ClientConfig::new(cli.server);
     config.use_proxy_env = !cli.no_proxy;
     let client = AuthClient::new(config)?;
@@ -84,6 +117,14 @@ async fn main() -> Result<()> {
     let local_identity = service.prepare_local_identity().await?;
     match cli.command {
         Command::Identity => println!("{}", serde_json::to_string_pretty(&local_identity)?),
+        Command::Host { allow } => {
+            let shutdown = host_shutdown_signal()?;
+            let rc = RcService::start_with_allowed(&local_identity, &allow).await?;
+            eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", rc.endpoint_id());
+            let result = shutdown.await;
+            rc.stop().await;
+            result?;
+        }
         Command::RegisterAccount { username } => {
             let password = rpassword::prompt_password("Account password (12-128 characters): ")?;
             let user = service.register_account(&username, &password).await?;
@@ -145,6 +186,9 @@ async fn main() -> Result<()> {
                 Command::RegisterAccount { .. }
                 | Command::Login { .. }
                 | Command::Logout
+                | Command::Host { .. }
+                | Command::Exec(_)
+                | Command::Shell { .. }
                 | Command::Identity => {
                     unreachable!()
                 }
@@ -155,6 +199,24 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn host_shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>>> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+            Ok(())
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async { Ok(tokio::signal::ctrl_c().await?) })
+    }
 }
 
 async fn shutdown_signal() {

@@ -71,10 +71,18 @@ dependencies = [
 name = "aidesk-rc"
 version = "0.1.0"
 dependencies = [
+ "aidesk-device",
+ "anyhow",
+ "getrandom 0.4.3",
  "rc-ident",
  "rc-net",
  "rc-node",
  "rc-proto",
+ "remote-control",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -102,6 +110,7 @@ name = "aidesk-runtime"
 version = "0.1.0"
 dependencies = [
  "aidesk-device",
+ "aidesk-rc",
  "anyhow",
  "clap",
  "rpassword",

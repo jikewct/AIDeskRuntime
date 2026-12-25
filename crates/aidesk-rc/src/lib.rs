@@ -1,10 +1,74 @@
-//! Integration boundary for remote-control libraries.
-//!
-//! Device identity is owned by aidesk-device. Networking RcService interfaces
-//! will be implemented in subsequent steps.
+//! AIDesk's embedded remote-control node.
 
-// Check the upstream library dependencies without exposing their APIs yet.
-use rc_ident as _;
-use rc_net as _;
-use rc_node as _;
-use rc_proto as _;
+use aidesk_device::{DeviceIdentity, LocalDeviceInfo};
+use anyhow::{Context, Result, ensure};
+use remote_control::{Node, NodeOptions};
+
+mod ipc;
+mod terminal;
+pub use terminal::{CommandClient, ExecOptions, ShellKind};
+
+#[cfg(test)]
+mod terminal_tests;
+
+pub struct RcService {
+    node: Node,
+    ipc: ipc::Server,
+}
+
+impl RcService {
+    /// Starts with an identity already prepared by DeviceService.
+    pub async fn start(identity: &LocalDeviceInfo) -> Result<Self> {
+        Self::start_with_allowed(identity, &[]).await
+    }
+
+    /// Explicitly trusted endpoint IDs are persisted by rc as auto-accept devices.
+    pub async fn start_with_allowed(
+        identity: &LocalDeviceInfo,
+        allowed: &[String],
+    ) -> Result<Self> {
+        let key_path = identity.key_path.clone();
+        // Node can create missing keys; AIDesk must only use the prepared identity.
+        let endpoint_id = tokio::task::spawn_blocking(move || {
+            DeviceIdentity::load(key_path).map(|key| key.endpoint_id())
+        })
+        .await
+        .context("load node identity worker failed")??;
+        ensure!(
+            endpoint_id == identity.endpoint_id,
+            "local device identity changed"
+        );
+
+        let mut options = NodeOptions::headless(identity.key_path.clone());
+        options.allow = allowed
+            .iter()
+            .map(|id| id.parse())
+            .collect::<Result<_, _>>()?;
+        let node = Node::start(options).await.context("start AIDesk node")?;
+        if node.id().to_string() != identity.endpoint_id {
+            node.stop().await;
+            anyhow::bail!("node identity does not match the local device identity");
+        }
+        let ipc = match ipc::Server::start(node.clone(), &identity.key_path).await {
+            Ok(ipc) => ipc,
+            Err(error) => {
+                node.stop().await;
+                return Err(error.context("start AIDesk local IPC"));
+            }
+        };
+        Ok(Self { node, ipc })
+    }
+
+    pub fn endpoint_id(&self) -> String {
+        self.node.id().to_string()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.node.is_closed()
+    }
+
+    pub async fn stop(&self) {
+        self.ipc.stop();
+        self.node.stop().await;
+    }
+}

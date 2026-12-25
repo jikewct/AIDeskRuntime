@@ -4,4 +4,5 @@
 .env.local
 .deploy/
 device.key
+node-ipc.json
 .device-key-*

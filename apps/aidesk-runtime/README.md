@@ -1,6 +1,6 @@
 # AIDesk Runtime 命令示例
 
-目前提供账号、设备管理和签名心跳 CLI，尚未自动启动 rc Node。
+目前提供账号、设备管理、签名心跳 CLI，以及 `host`、`exec` 和 `shell` 命令。
 以下命令从 AIDeskRuntime 仓库根目录执行。
 
 ## 编译与 adrt 别名
@@ -56,6 +56,59 @@ adrt --data-dir /absolute/path/aidesk-data identity
 程序不会自动搜索、导入或修改其他 rc 实例的密钥。
 
 自动初始化身份不会自动关联云端账号，仍需按下面的步骤登录和注册设备。
+
+## 前台通信节点
+
+```bash
+adrt host
+# 使用独立的数据目录
+adrt --data-dir /absolute/path/aidesk-data host
+```
+
+`host` 不需要登录或账号服务器在线，复用 DeviceService 准备的 `device.key`。
+启动成功后输出 `AIDesk host ready` 和本机 endpoint ID，与 `adrt identity` 一致。
+进程在前台持续运行；按 Ctrl-C（Unix 也支持 SIGTERM）停止节点并释放身份锁。
+同一身份已有节点运行时，再次启动会报错；停止后可使用原身份重新启动。
+
+节点读取数据目录中的 rc `settings.txt` 配置。本阶段关闭 LAN 发现，
+已有 rc 设备和 relay 配置仍按 rc 原有逻辑读取。节点不会自动注册设备或发送账号心跳，
+尚未接入 `view`、桌面操作或操作系统后台服务。
+
+## 远程执行和交互终端
+
+控制端需要先启动 `adrt host`，并在另一个终端登录账号。被控端需要显式授权
+控制端 `adrt identity` 输出的 endpoint ID：
+
+```bash
+# 被控端：替换为控制端的完整 endpoint_id，可重复 --allow 授权多个控制端
+adrt host --allow <controller_endpoint_id>
+
+# 控制端终端一：保持本地节点运行
+adrt host
+
+# 控制端终端二：替换为当前账号下目标设备的 10 位 device_code
+adrt exec 0123456789 --shell sh 'printf "hello\\n"; exit 7'
+adrt exec 0123456789 --json --timeout 10 'uname -a'
+adrt exec 0123456789 --stdin < script.sh
+adrt exec 0123456789 --file script.sh
+adrt shell 0123456789
+```
+
+`exec` 和 `shell` 会查询当前账号的设备码，转换为 endpoint ID，然后通过本地 Node
+建立连接；云端设备列表本身不授予控制权限。`--allow` 沿用 rc 的持久化自动接受授权，
+后续省略参数不会撤销已有授权；本阶段尚未提供授权管理命令。
+
+两端还需要可用的直连地址或 relay 路径；设备资料和账号心跳不保证远程连接可用。
+离线内网使用时，沿用已有 rc 的设备地址或 relay 配置。
+
+控制端所有命令必须使用同一个 `--data-dir`。本地 IPC 只监听回环地址，
+连接信息和随机凭据保存在该目录的 `node-ipc.json`（Unix 权限 0600），
+正常停止时删除；不要分享该文件。
+
+`exec` 保留远端退出码，超时返回 124，本地或连接失败返回 255。
+支持 `--cwd`、`--shell`、`--stdin`、`--file`、`--timeout`、`--detach`、
+`--admin`、`--max-output` 和 `--json`，具体能力仍取决于被控端版本和平台。
+`shell` 必须在真实终端中运行；它复用 rc 的交互、窗口大小同步和终端恢复逻辑。
 
 ## 账号注册与登录
 
