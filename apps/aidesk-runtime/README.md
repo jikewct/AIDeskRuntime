@@ -1,6 +1,6 @@
 # AIDesk Runtime 命令示例
 
-目前提供账号、设备管理、签名心跳 CLI，以及 `host`、`exec` 和 `shell` 命令。
+目前提供账号、设备管理、签名心跳 CLI，以及 `host`、`exec`、`shell`、`cp`、`desktop` 和 `view` 命令。
 以下命令从 AIDeskRuntime 仓库根目录执行。
 
 ## 编译与 adrt 别名
@@ -72,7 +72,8 @@ adrt --data-dir /absolute/path/aidesk-data host
 
 节点读取数据目录中的 rc `settings.txt` 配置。本阶段关闭 LAN 发现，
 已有 rc 设备和 relay 配置仍按 rc 原有逻辑读取。节点不会自动注册设备或发送账号心跳，
-尚未接入 `view`、桌面操作或操作系统后台服务。
+尚未接入操作系统后台服务。默认构建的 host 为 headless；
+被控端需要执行桌面操作时，使用下面的 `desktop` 构建。
 
 ## 远程执行和交互终端
 
@@ -109,6 +110,132 @@ adrt shell 0123456789
 支持 `--cwd`、`--shell`、`--stdin`、`--file`、`--timeout`、`--detach`、
 `--admin`、`--max-output` 和 `--json`，具体能力仍取决于被控端版本和平台。
 `shell` 必须在真实终端中运行；它复用 rc 的交互、窗口大小同步和终端恢复逻辑。
+
+### 同一台 Mac 上测试两个节点
+
+如果目标设备码对应当前控制端 host 的身份，`exec` 会报
+`Connecting to ourself is not supported`。rc Node 不支持连接自身；
+同机测试需要使用不同数据目录，分别生成控制端和被控端身份。
+
+先按上文登录账号。在终端一查看控制端身份，记下完整 `endpoint_id`，
+然后启动并保持控制端 host 运行（已运行时无需重复启动）：
+
+```bash
+adrt identity
+adrt host
+```
+
+在终端二使用独立目录注册测试被控端，记下返回的新 `device_code`。
+将下面的 `<controller_endpoint_id>` 替换为终端一的 endpoint ID：
+
+```bash
+adrt --data-dir ~/.aidesk-test-host register-device --name local-test
+adrt --data-dir ~/.aidesk-test-host host --allow <controller_endpoint_id>
+```
+
+在终端三使用控制端默认目录，连接新注册的被控端设备码：
+
+```bash
+adrt exec <new_device_code> 'ls'
+adrt exec <new_device_code> --shell sh 'ls'
+adrt shell <new_device_code>
+```
+
+`--shell` 指定解释器，不能写成 `--shell ls`；`ls` 是要执行的命令。
+三个终端应使用同一个账号服务地址；账号会话按服务地址共享，不随数据目录变化。
+两端仍需有可用的直连或 relay 路径。测试被控端使用独立持久化身份，
+不要把它的密钥复制到控制端目录，否则两者又会变成同一身份。
+
+## 文件复制
+
+```bash
+# 上传文件或文件夹；远端使用 device_code:path
+adrt cp './资料 with spaces' '0123456789:Documents'
+adrt cp --exclude '*.tmp' --max-size 100 ./project '0123456789:Desktop'
+
+# 下载，也可以指定新的本地文件名
+adrt cp '0123456789:Documents/report.pdf' ./report-copy.pdf
+
+# Windows 远端路径保留盘符
+adrt cp ./report.pdf '0123456789:D:\Documents\report.pdf'
+```
+
+一次复制必须恰有一端是远端。设备码、登录、本地 host 和被控端授权要求与 `exec` 相同。
+已有目标目录会接收源文件名或源目录名；不存在的目标路径用作新的名称。
+现有同名文件会覆盖，不执行删除其他文件的镜像同步。`--max-size` 单位为 MiB，
+0 表示无限制，`--exclude` 可重复；上传和下载均沿用 rc 的过滤与大小检查。
+路径沿用 rc 的 `device:path` 解析规则，单字符 Windows 盘符不视为远端；
+其他包含冒号的本地路径暂不支持。
+
+## 桌面操作
+
+命令发送端可使用默认构建；**接收桌面操作的 host** 需要启用 `desktop`：
+
+```bash
+cargo build -p aidesk-runtime --features desktop --locked
+# 重新启动被控端 host
+adrt host --allow <controller_endpoint_id>
+```
+
+macOS host 会请求屏幕录制和辅助功能权限，并在主线程运行 AppKit 事件循环。
+需要在「系统设置 → 隐私与安全性」中允许相应权限；修改权限后按系统提示重启 host。
+缺少权限、没有活动桌面或目标平台不支持时，命令会报告错误。
+
+```bash
+adrt desktop windows 0123456789 --json
+adrt desktop shot 0123456789 --out ./screen.png --format png --max-width 1280 --json
+adrt desktop shot 0123456789 --out ./window.jpg --hwnd 12345
+adrt desktop ui 0123456789 tree --hwnd 12345 --json
+adrt desktop ui 0123456789 focus 12345
+adrt desktop ui 0123456789 click 100 80 --hwnd 12345
+adrt desktop ui 0123456789 type 'Hello' --hwnd 12345
+adrt desktop ui 0123456789 key 'cmd+a' --hwnd 12345
+adrt desktop ui 0123456789 scroll 500 400 -120
+```
+
+`windows` 返回的 `hwnd` 是 rc 的跨平台窗口标识。`click --hwnd` 的坐标相对于该窗口，
+不带窗口标识时使用桌面坐标。`ui` 还提供 `invoke` 和 `set-value`；
+UI 树和操作能力按 rc 对应平台实现执行。截图保存到控制端，不会修改被控端文件。
+本阶段不启用虚拟显示管理，虚拟显示和后台点击等参数受上游平台能力限制。
+
+## 远程桌面查看器
+
+控制端和被控端均需使用 `desktop` 构建。控制端保持本地 host 运行、登录账号，
+被控端通过 `--allow` 授权控制端身份，要求与 `exec` 相同：
+
+```bash
+cargo build -p aidesk-runtime --features desktop --locked
+adrt view 0123456789
+# 同一台 Mac 上用两个独立身份测试时必须禁用输入，避免输入回环
+adrt view 0123456789 --view-only
+# 已知直连地址可显式指定；自动关闭参数用于验证
+adrt view 0123456789 --addr 192.168.0.110:21118 --view-only --seconds 10
+```
+
+目标地址必须是被控端实际监听的地址和端口，不是账号服务器的 HTTP 端口。
+正常连接会先用设备码查询 endpoint ID，再从同一数据目录的本地 Node 获取路由。
+`view` 还支持 `--no-public`、`--display`、`--fps` 和 `--mbps`，窗口在主线程运行。
+关闭窗口会结束查看器进程和会话，本地常驻 host 保持运行。
+
+画质和音频偏好分别位于控制端数据目录的 `quality.txt` 和 `audio.txt`。
+查看器的分屏副窗和终端按钮使用内部命令继承设备身份，无需再次查询云端设备码。
+内部命令不是公开 CLI，原有 rc 安装服务、helper、更新和虚拟显示管理不在此阶段接入。
+macOS 的真实画面和输入仍要求被控端的屏幕录制及辅助功能权限；
+仅能连接成功并不代表已经收到或显示画面。
+
+## TODO：系统服务、helper 与更新（第 5 步）
+
+暂缓实施，后续单独推进：
+
+- [ ] 系统服务：安装、卸载、启动、停止、状态查询及开机自启。
+- [ ] 用户会话 helper：在登录用户会话中处理屏幕、输入和剪贴板，适配服务与桌面会话之间的通信。
+- [ ] 生命周期管理：协调前台 host、系统服务和 helper，避免同一身份重复启动，处理登录、注销、重启和正常退出。
+- [ ] 更新：下载并验证更新包，停止旧进程、替换程序并重新启动，提供失败恢复路径。
+- [ ] 分平台接入：Windows 服务与用户会话、macOS LaunchAgent／必要 helper、Linux systemd 与图形会话。
+
+实施前先明确优先平台、服务运行身份、数据目录和凭据存储访问方式，
+以及账号退出、设备解绑后已有连接和持久化授权的处理规则。
+复用 rc 实现时，需要适配 adrt 的程序路径、设备身份和内部命令入口，不能直接照搬安装命令。
 
 ## 账号注册与登录
 

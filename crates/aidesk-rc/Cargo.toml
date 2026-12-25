@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+desktop = ["remote-control/desktop"]
+
 [dependencies]
 aidesk-device.workspace = true
 anyhow = "1"

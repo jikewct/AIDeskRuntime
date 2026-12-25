@@ -6,7 +6,13 @@ use remote_control::{Node, NodeOptions};
 
 mod ipc;
 mod terminal;
-pub use terminal::{CommandClient, ExecOptions, ShellKind};
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use remote_control::embedded::privacy_cover;
+#[cfg(feature = "desktop")]
+pub use remote_control::embedded::{audio_agent, host_process};
+#[cfg(feature = "desktop")]
+pub use terminal::EmbeddedView;
+pub use terminal::{CommandClient, CopyOptions, ExecOptions, GuiRequest, ShellKind, ShotOptions};
 
 #[cfg(test)]
 mod terminal_tests;

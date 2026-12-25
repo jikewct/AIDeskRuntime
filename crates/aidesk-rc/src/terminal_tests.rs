@@ -137,5 +137,90 @@ async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Res
             .exists()
     );
     ensure!(CommandClient::new(&controller_id).is_err());
+    // rc's terminal handlers are process-wide, so keep the node scenarios sequential.
+    copy_round_trips_nested_binary_files_and_reports_failures().await?;
     Ok(())
+}
+
+async fn copy_round_trips_nested_binary_files_and_reports_failures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let controller_id = identity(&dir.path().join("controller")).await?;
+    let host_id = identity(&dir.path().join("host")).await?;
+    let controller = RcService::start(&controller_id).await?;
+    let host =
+        RcService::start_with_allowed(&host_id, &[controller_id.endpoint_id.clone()]).await?;
+    let checks = async {
+        pair(&controller, &host).await?;
+        let source = dir.path().join("资料 with spaces");
+        let remote = dir.path().join("remote");
+        let download = dir.path().join("download");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::create_dir(&remote)?;
+        let binary: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        fs::write(source.join("nested/data.bin"), &binary)?;
+        fs::write(source.join("skip.tmp"), b"excluded")?;
+        let client = CommandClient::new(&controller_id)?;
+        let from = source.to_string_lossy().into_owned();
+        let to = format!("{}:{}", host.endpoint_id(), remote.display());
+        timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || {
+                client.copy(
+                    &from,
+                    &to,
+                    CopyOptions {
+                        excludes: vec!["*.tmp".into()],
+                        ..Default::default()
+                    },
+                )
+            }),
+        )
+        .await???;
+        let uploaded = remote.join("资料 with spaces");
+        ensure!(fs::read(uploaded.join("nested/data.bin"))? == binary);
+        ensure!(!uploaded.join("skip.tmp").exists());
+        let client = CommandClient::new(&controller_id)?;
+        let from = format!("{}:{}", host.endpoint_id(), uploaded.display());
+        let to = download.to_string_lossy().into_owned();
+        timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || client.copy(&from, &to, CopyOptions::default())),
+        )
+        .await???;
+        ensure!(fs::read(download.join("nested/data.bin"))? == binary);
+
+        let client = CommandClient::new(&controller_id)?;
+        let from = format!("{}:{}/missing.txt", host.endpoint_id(), remote.display());
+        let to = dir
+            .path()
+            .join("missing-download")
+            .to_string_lossy()
+            .into_owned();
+        let result = timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || client.copy(&from, &to, CopyOptions::default())),
+        )
+        .await??;
+        ensure!(result.is_err(), "nonexistent remote source was accepted");
+
+        #[cfg(not(feature = "desktop"))]
+        {
+            let client = CommandClient::new(&controller_id)?;
+            let target = host.endpoint_id();
+            let result = timeout(
+                Duration::from_secs(20),
+                tokio::task::spawn_blocking(move || client.windows(&target, None, 0.0, true)),
+            )
+            .await??;
+            ensure!(result.is_err_and(|error| {
+                error
+                    .to_string()
+                    .contains("unavailable on this headless host")
+            }));
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    tokio::join!(controller.stop(), host.stop());
+    checks
 }

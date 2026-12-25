@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, sync::Arc};
 
+mod copy;
+mod desktop;
 mod terminal;
+mod view;
 
 #[derive(Parser)]
 #[command(about = "AIDesk device client and communication host")]
@@ -52,6 +55,34 @@ enum Command {
     Shell {
         device_code: String,
     },
+    /// Copy between a local path and device_code:path.
+    Cp(copy::CopyArgs),
+    #[command(subcommand)]
+    Desktop(desktop::DesktopCommand),
+    /// Open the remote desktop in a native window (requires a desktop build).
+    View(view::ViewArgs),
+    #[cfg(feature = "desktop")]
+    #[command(name = "__rc-view", hide = true)]
+    RcView {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<std::ffi::OsString>,
+    },
+    #[cfg(feature = "desktop")]
+    #[command(name = "__rc-shell", hide = true)]
+    RcShell {
+        #[arg(long)]
+        key: PathBuf,
+        endpoint_id: String,
+    },
+    #[cfg(feature = "desktop")]
+    #[command(name = "audio-agent", hide = true)]
+    AudioAgent,
+    #[cfg(all(feature = "desktop", target_os = "macos"))]
+    #[command(name = "privacy-cover", hide = true)]
+    PrivacyCover {
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        name: String,
+    },
     /// Keep reporting this device's presence every 30 seconds until Ctrl-C.
     Heartbeat {
         device_code: String,
@@ -80,10 +111,34 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "desktop")]
+    if let Some(result) = view::run_internal(&cli.command) {
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{error:#}");
+                255
+            }
+        };
+        std::process::exit(code);
+    }
+    #[cfg(not(feature = "desktop"))]
+    if matches!(&cli.command, Command::View(_)) {
+        anyhow::bail!(
+            "view requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
+        );
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    if matches!(&cli.command, Command::Exec(_) | Command::Shell { .. }) {
+    if matches!(
+        &cli.command,
+        Command::Exec(_)
+            | Command::Shell { .. }
+            | Command::Cp(_)
+            | Command::Desktop(_)
+            | Command::View(_)
+    ) {
         let prepared = runtime.block_on(terminal::prepare(&cli));
         drop(runtime);
         let code = match prepared.and_then(|prepared| terminal::run(cli.command, prepared)) {
@@ -94,6 +149,10 @@ fn main() -> Result<()> {
             }
         };
         std::process::exit(code);
+    }
+    #[cfg(feature = "desktop")]
+    if matches!(&cli.command, Command::Host { .. }) {
+        return aidesk_rc::host_process(move || runtime.block_on(run(cli)));
     }
     runtime.block_on(run(cli))
 }
@@ -189,9 +248,18 @@ async fn run(cli: Cli) -> Result<()> {
                 | Command::Host { .. }
                 | Command::Exec(_)
                 | Command::Shell { .. }
+                | Command::Cp(_)
+                | Command::Desktop(_)
+                | Command::View(_)
                 | Command::Identity => {
                     unreachable!()
                 }
+                #[cfg(feature = "desktop")]
+                Command::RcView { .. } | Command::RcShell { .. } | Command::AudioAgent => {
+                    unreachable!()
+                }
+                #[cfg(all(feature = "desktop", target_os = "macos"))]
+                Command::PrivacyCover { .. } => unreachable!(),
             };
             if !output.is_null() {
                 println!("{}", serde_json::to_string_pretty(&output)?);

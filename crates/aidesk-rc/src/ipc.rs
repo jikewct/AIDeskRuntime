@@ -70,11 +70,20 @@ impl Server {
                         let mut bytes = vec![0; len];
                         stream.read_exact(&mut bytes).await?;
                         let request = String::from_utf8(bytes)?;
-                        // This endpoint only exposes the operations needed by terminal clients.
+                        // Only authenticated session clients use this endpoint.
                         ensure!(
                             matches!(
                                 request.split('\t').next(),
-                                Some("peek" | "dial" | "proof" | "term-proxy" | "version")
+                                Some(
+                                    "peek"
+                                        | "dial"
+                                        | "proof"
+                                        | "term-proxy"
+                                        | "version"
+                                        | "dial-live-wan"
+                                        | "dial-live-direct"
+                                        | "direct-seen"
+                                )
                             ),
                             "unsupported local IPC request"
                         );

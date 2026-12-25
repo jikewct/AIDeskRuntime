@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+desktop = ["aidesk-rc/desktop"]
+
 [dependencies]
 aidesk-device = { workspace = true, features = ["native-keyring"] }
 aidesk-rc = { path = "../../crates/aidesk-rc" }

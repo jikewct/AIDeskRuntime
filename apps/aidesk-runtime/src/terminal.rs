@@ -38,6 +38,7 @@ pub(crate) struct ExecArgs {
 pub(crate) struct Prepared {
     client: CommandClient,
     endpoint_id: String,
+    name: String,
 }
 
 pub(crate) async fn prepare(cli: &Cli) -> Result<Prepared> {
@@ -51,6 +52,9 @@ pub(crate) async fn prepare(cli: &Cli) -> Result<Prepared> {
             &args.device_code
         }
         Command::Shell { device_code } => device_code,
+        Command::Cp(args) => args.device_code()?,
+        Command::Desktop(args) => args.device_code(),
+        Command::View(args) => &args.device_code,
         _ => bail!("not a terminal command"),
     };
     ensure!(
@@ -74,6 +78,7 @@ pub(crate) async fn prepare(cli: &Cli) -> Result<Prepared> {
     Ok(Prepared {
         client,
         endpoint_id: device.endpoint_id,
+        name: device.name,
     })
 }
 
@@ -95,6 +100,9 @@ pub(crate) fn run(command: Command, prepared: Prepared) -> Result<i32> {
             },
         ),
         Command::Shell { .. } => prepared.client.shell(&prepared.endpoint_id),
+        Command::Cp(args) => args.run(prepared.client, &prepared.endpoint_id),
+        Command::Desktop(args) => args.run(prepared.client, &prepared.endpoint_id),
+        Command::View(args) => args.run(prepared.client, &prepared.endpoint_id, &prepared.name),
         _ => bail!("not a terminal command"),
     }
 }

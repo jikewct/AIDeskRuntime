@@ -2,14 +2,14 @@
 
 AIDesk 的 Rust workspace，包含设备端 Runtime、账号后台和中继应用。
 已完成工程骨架、rc 库依赖接入、账号与设备服务，以及客户端 DeviceService。
-Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`，以及远程命令 `exec` 和交互终端 `shell`；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。relay 入口仍为占位程序。
+Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/`shell`、文件复制 `cp`、`desktop` 操作和可选的原生 `view` 查看器；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。`aidesk-relay` 直接复用 rc-relay，见 [中继说明](apps/aidesk-relay/README.md)。
 第五阶段已接入设备签名心跳，并提供 [Docker Compose 一键部署与验收](deploy/README.md)。
 
 | 路径 | 用途 |
 | --- | --- |
 | `apps/aidesk-runtime` | 设备端 Runtime 入口 |
 | `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
-| `apps/aidesk-relay` | 中继入口，依赖启用 server 功能的 rc-relay 库 |
+| `apps/aidesk-relay` | 直接转调 rc-relay CLI 的中继入口 |
 | `crates/aidesk-rc` | RcService，使用 DeviceService 身份管理嵌入式 Node 启停 |
 | `crates/aidesk-device` | HTTP 账号客户端、DeviceService 和会话存储，详见 [客户端说明](crates/aidesk-device/README.md) |
 | `tests/remote-control` | 独立 rc 兼容性测试包，其他第三方测试按项目另建目录 |
@@ -33,6 +33,9 @@ cargo fmt -p aidesk-device -p aidesk-rc -p aidesk-runtime -p aidesk-server -p ai
 
 构建使用本仓库的 Cargo.lock 和 target 目录，无须相邻目录的 rc checkout，
 也不会启动 rc 进程。首次构建需要下载 Cargo 依赖。
+开发和测试构建默认关闭调试符号以减少磁盘占用，仍保留增量编译和调试断言。
+需要断点和变量调试时，可临时使用 `CARGO_PROFILE_DEV_DEBUG=2 cargo build -p aidesk-runtime`，
+测试调试对应 `CARGO_PROFILE_TEST_DEBUG=2 cargo test`。调整配置不会自动清除已有构建缓存。
 格式检查显式指定本项目的包，避免 cargo fmt --all 递归检查 path 依赖中的上游源码。
 
 ## 测试范围
@@ -58,8 +61,8 @@ submodule 来源为 https://github.com/jikewct/remote-control.git，初始固定
 `715d07e04d670ad345625e9e109559986c1a08ab`，对应 rc 1.5.0。
 实际使用的版本以 Git 记录的 submodule 提交为准，不自动跟随分支更新。
 
-根 Cargo.toml 显式配置当前依赖图所需的五项 vendor 补丁。
-winit 尚未进入 AIDesk 依赖图，后续接入相关窗口功能时再添加其 vendor 补丁。
+根 Cargo.toml 显式配置当前依赖图所需的六项 vendor 补丁。
+winit 的 vendor 补丁用于可选的 `desktop` 构建；默认仍为 headless host。
 rc 自身的 profile 和 .cargo/config.toml 不会自动应用于本 workspace，后续按目标平台接入。
 
 本项目初始 Cargo.lock 以固定 rc 提交的锁文件为基准，再由 Cargo 调整为本工作区的依赖图。
@@ -73,5 +76,6 @@ rc 自身的 profile 和 .cargo/config.toml 不会自动应用于本 workspace�
 
 当前通过 path 依赖使用 rc 的公共库。为生命周期测试，submodule 中已增加
 remote-control 的 library target 和 Node 最小公开接口，尚未完成 Node 与应用的全面解耦，
-文件服务接口尚未提取。终端命令通过新增的 `embedded` feature 适配 AIDesk 身份和本地 IPC，
+独立文件服务接口尚未提取，`cp` 复用终端协议中的文件传输。终端和桌面操作命令通过
+`embedded` feature 适配 AIDesk 身份和本地 IPC，
 未启用该 feature 时保留 rc 原有入口。fork 改动未提交时，父仓库的 submodule 指针无法保存这些源码改动。
