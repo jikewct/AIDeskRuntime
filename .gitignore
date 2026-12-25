@@ -1,2 +1,7 @@
 /target/
 .DS_Store
+.env
+.env.local
+.deploy/
+device.key
+.device-key-*

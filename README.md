@@ -1,14 +1,17 @@
 # AIDeskRuntime
 
 AIDesk 的 Rust workspace，包含设备端 Runtime、账号后台和中继应用。
-目前完成工程骨架及 rc 库依赖接入。三个应用入口仅输出占位提示，尚未启动服务。
+已完成工程骨架、rc 库依赖接入、账号与设备服务，以及客户端 DeviceService。
+Runtime 已接入账号和设备管理 CLI；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。relay 入口仍为占位程序。
+第五阶段已接入设备签名心跳，并提供 [Docker Compose 一键部署与验收](deploy/README.md)。
 
 | 路径 | 用途 |
 | --- | --- |
 | `apps/aidesk-runtime` | 设备端 Runtime 入口 |
-| `apps/aidesk-server` | 账号、设备目录与授权后台入口 |
+| `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
 | `apps/aidesk-relay` | 中继入口，依赖启用 server 功能的 rc-relay 库 |
 | `crates/aidesk-rc` | rc 库适配边界，后续实现 RcService |
+| `crates/aidesk-device` | HTTP 账号客户端、DeviceService 和会话存储，详见 [客户端说明](crates/aidesk-device/README.md) |
 | `tests/remote-control` | 独立 rc 兼容性测试包，其他第三方测试按项目另建目录 |
 | `third_party/remote-control` | rc fork 的 submodule，保留独立 workspace |
 
@@ -25,7 +28,7 @@ cargo build --workspace --locked
 ```bash
 git submodule update --init --recursive
 cargo check --workspace --all-targets --locked
-cargo fmt -p aidesk-rc -p aidesk-runtime -p aidesk-server -p aidesk-relay -p aidesk-remote-control-tests -- --check
+cargo fmt -p aidesk-device -p aidesk-rc -p aidesk-runtime -p aidesk-server -p aidesk-relay -p aidesk-remote-control-tests -- --check
 ```
 
 构建使用本仓库的 Cargo.lock 和 target 目录，无须相邻目录的 rc checkout，

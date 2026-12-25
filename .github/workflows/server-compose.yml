@@ -1,0 +1,40 @@
+name: Server Compose
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'apps/aidesk-server/**'
+      - 'deploy/**'
+      - 'compose.yaml'
+      - '.dockerignore'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/server-compose.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  deployment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build and start stack
+        run: ./deploy/up.sh
+      - name: Verify APIs and idempotent administrator bootstrap
+        run: |
+          python3 deploy/smoke.py
+          docker compose run --rm admin-init
+          docker compose restart server
+          docker compose up -d --wait --wait-timeout 120
+          python3 deploy/smoke.py
+      - name: Show deployment logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
+      - name: Remove disposable CI stack and database volume
+        if: always()
+        run: docker compose down --volumes

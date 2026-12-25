@@ -3,3 +3,24 @@ name = "aidesk-server"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5.3"
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.4"
+iroh-base = { version = "=1.4.1", default-features = false, features = ["key"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "mysql", "migrate", "macros"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+aidesk-device.workspace = true
+tempfile = "3"
+serde_json = "1"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AIDesk · 管理后台</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/admin/"><span class="mark">A</span> AIDesk <span class="muted">/ 管理后台</span></a>
+    <div id="account" hidden><span id="admin-name"></span><button id="logout" class="quiet">退出登录</button></div>
+  </header>
+  <main>
+    <section id="login-panel" class="login-card">
+      <p class="eyebrow">AIDESK CONSOLE</p>
+      <h1>管理你的设备网络</h1>
+      <p class="muted">使用管理员账号查看注册用户与设备。</p>
+      <form id="login-form">
+        <label for="username">管理员账号</label>
+        <input id="username" name="username" autocomplete="username" required maxlength="32" autofocus>
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+        <button id="login-button" type="submit">登录后台</button>
+      </form>
+      <p class="hint">会话仅保存在当前页面，刷新后需重新登录。</p>
+    </section>
+    <section id="console" hidden>
+      <div class="page-title"><div><p class="eyebrow">WORKSPACE OVERVIEW</p><h1>用户与设备</h1><p class="muted">查看账号资料、设备身份及当前绑定关系。</p></div><span class="readonly">只读管理</span></div>
+      <nav class="tabs" aria-label="管理视图">
+        <button id="users-tab" class="tab active" aria-pressed="true">注册用户</button>
+        <button id="devices-tab" class="tab" aria-pressed="false">设备目录</button>
+      </nav>
+      <section class="list-card" aria-labelledby="list-title">
+        <div class="list-header"><div><h2 id="list-title">注册用户</h2><p id="list-caption" class="muted"></p></div><div class="actions"><button id="clear-filter" class="quiet" hidden>全部设备</button><button id="refresh" class="quiet">刷新</button></div></div>
+        <div class="table-wrap" id="table-wrap" aria-busy="false"><table><thead id="table-head"></thead><tbody id="table-body"></tbody></table></div>
+        <p id="empty" class="empty" hidden>暂无记录</p>
+        <div class="pagination"><span id="page-info" class="muted"></span><div class="actions"><button id="first" class="quiet">回到首页</button><button id="next" class="quiet">下一页 →</button></div></div>
+      </section>
+    </section>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+  <footer>AIDesk Runtime · 设备身份与账号目录</footer>
+</body>
+</html>

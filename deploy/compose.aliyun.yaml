@@ -1,0 +1,20 @@
+# Deployment override for the current mainland China host. Digests were checked
+# against Docker Hub's official linux/amd64 manifests before deployment.
+x-build-args: &build-args
+  RUST_IMAGE: docker.m.daocloud.io/library/rust@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6
+  RUNTIME_IMAGE: docker.m.daocloud.io/library/debian@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
+  BUILDKIT_SYNTAX: docker.m.daocloud.io/docker/dockerfile:1
+  CARGO_BUILD_JOBS: "1"
+  CARGO_REGISTRY_MIRROR: sparse+https://rsproxy.cn/index/
+  DEBIAN_MIRROR: http://mirrors.aliyun.com/debian
+  DEBIAN_SECURITY_MIRROR: http://mirrors.aliyun.com/debian-security
+
+services:
+  mysql:
+    image: docker.m.daocloud.io/library/mysql@sha256:5f6879400661ce93f2d9080c9855cb8b3e2a65b1a509986abb21e78f44268b00
+  admin-init:
+    build:
+      args: *build-args
+  server:
+    build:
+      args: *build-args

@@ -5,6 +5,7 @@ members = [
     "apps/aidesk-server",
     "apps/aidesk-runtime",
     "crates/aidesk-rc",
+    "crates/aidesk-device",
     "tests/remote-control",
 ]
 default-members = [
@@ -12,6 +13,7 @@ default-members = [
     "apps/aidesk-server",
     "apps/aidesk-runtime",
     "crates/aidesk-rc",
+    "crates/aidesk-device",
 ]
 exclude = ["third_party/remote-control"]
 
@@ -21,7 +23,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-aidesk-rc = { path = "crates/aidesk-rc" }
+aidesk-device = { path = "crates/aidesk-device" }
 rc-ident = { path = "third_party/remote-control/crates/rc-ident" }
 rc-net = { path = "third_party/remote-control/crates/rc-net" }
 rc-node = { path = "third_party/remote-control/crates/rc-node" }

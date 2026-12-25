@@ -1,0 +1,80 @@
+name: aidesk
+
+x-app: &app
+  image: aidesk-server:local
+  build:
+    context: .
+    dockerfile: apps/aidesk-server/Dockerfile
+  environment:
+    DATABASE_URL_FILE: /run/secrets/database_url
+    AIDESK_SESSION_TTL_SECONDS: ${AIDESK_SESSION_TTL_SECONDS:-86400}
+    RUST_LOG: ${RUST_LOG:-info}
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  secrets:
+    - database_url
+
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: aidesk
+      MYSQL_USER: aidesk
+      MYSQL_PASSWORD_FILE: /run/secrets/database_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/root_password
+    secrets:
+      - database_password
+      - root_password
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /run/secrets/database_password) mysql --protocol=TCP -h 127.0.0.1 -uaidesk aidesk -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  admin-init:
+    <<: *app
+    restart: "no"
+    command: ["bootstrap-admin", "--username", "${AIDESK_ADMIN_USERNAME:-operator}", "--password-file", "/run/secrets/admin_password"]
+    secrets:
+      - database_url
+      - admin_password
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  server:
+    <<: *app
+    restart: unless-stopped
+    ports:
+      - "${AIDESK_HOST_BIND:-127.0.0.1}:${AIDESK_HTTP_PORT:-8080}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      admin-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "4", "http://127.0.0.1:8080/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  mysql_data:
+
+secrets:
+  database_password:
+    file: ${AIDESK_SECRETS_DIR:-./.deploy/secrets}/database_password
+  root_password:
+    file: ${AIDESK_SECRETS_DIR:-./.deploy/secrets}/root_password
+  database_url:
+    file: ${AIDESK_SECRETS_DIR:-./.deploy/secrets}/database_url
+  admin_password:
+    file: ${AIDESK_SECRETS_DIR:-./.deploy/secrets}/admin_password

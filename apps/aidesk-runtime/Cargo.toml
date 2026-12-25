@@ -5,4 +5,12 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-aidesk-rc.workspace = true
+aidesk-device = { workspace = true, features = ["native-keyring"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+tempfile = "3"

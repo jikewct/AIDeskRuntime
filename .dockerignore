@@ -1,0 +1,10 @@
+.git
+**/.git
+target
+**/target
+.deploy
+**/.env
+**/.env.local
+**/device.key
+**/*.pem
+.DS_Store
