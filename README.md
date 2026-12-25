@@ -1,1 +1,71 @@
-init
+# AIDeskRuntime
+
+AIDesk 的 Rust workspace，包含设备端 Runtime、账号后台和中继应用。
+目前完成工程骨架及 rc 库依赖接入。三个应用入口仅输出占位提示，尚未启动服务。
+
+| 路径 | 用途 |
+| --- | --- |
+| `apps/aidesk-runtime` | 设备端 Runtime 入口 |
+| `apps/aidesk-server` | 账号、设备目录与授权后台入口 |
+| `apps/aidesk-relay` | 中继入口，依赖启用 server 功能的 rc-relay 库 |
+| `crates/aidesk-rc` | rc 库适配边界，后续实现 RcService |
+| `tests/remote-control` | 独立 rc 兼容性测试包，其他第三方测试按项目另建目录 |
+| `third_party/remote-control` | rc fork 的 submodule，保留独立 workspace |
+
+## 获取与构建
+
+```bash
+git clone --recurse-submodules <AIDeskRuntime 仓库地址>
+cd AIDeskRuntime
+cargo build --workspace --locked
+```
+
+已有 checkout 可初始化依赖。
+
+```bash
+git submodule update --init --recursive
+cargo check --workspace --all-targets --locked
+cargo fmt -p aidesk-rc -p aidesk-runtime -p aidesk-server -p aidesk-relay -p aidesk-remote-control-tests -- --check
+```
+
+构建使用本仓库的 Cargo.lock 和 target 目录，无须相邻目录的 rc checkout，
+也不会启动 rc 进程。首次构建需要下载 Cargo 依赖。
+格式检查显式指定本项目的包，避免 cargo fmt --all 递归检查 path 依赖中的上游源码。
+
+## 测试范围
+
+```bash
+# 默认应用和业务库，不包含第三方兼容性测试包
+cargo test --locked
+# 独立运行 rc 兼容性测试
+cargo test -p aidesk-remote-control-tests --locked
+# 所有 workspace 成员
+cargo test --workspace --locked
+```
+
+首个测试验证 rc Ping/Pong 的固定协议字节及截断输入处理，详见 [测试说明](tests/remote-control/README.md)。
+第二步使用本机回环 Endpoint 验证真实 QUIC 建连、双方身份和 rc 消息往返，无公网 relay 依赖。
+第三步直接调用 rc 的 Node 库接口，验证启停、身份锁、同身份重启和损坏密钥处理。
+
+## rc 版本管理
+
+submodule 来源为 https://github.com/jikewct/remote-control.git，初始固定提交为
+`715d07e04d670ad345625e9e109559986c1a08ab`，对应 rc 1.5.0。
+实际使用的版本以 Git 记录的 submodule 提交为准，不自动跟随分支更新。
+
+根 Cargo.toml 显式配置当前依赖图所需的五项 vendor 补丁。
+winit 尚未进入 AIDesk 依赖图，后续接入相关窗口功能时再添加其 vendor 补丁。
+rc 自身的 profile 和 .cargo/config.toml 不会自动应用于本 workspace，后续按目标平台接入。
+
+本项目初始 Cargo.lock 以固定 rc 提交的锁文件为基准，再由 Cargo 调整为本工作区的依赖图。
+其中 noq 1.4.0 与 vendored noq-proto 1.4.0 配套。
+直接删除锁文件或全量更新依赖可能选中接口不兼容的版本，依赖升级需要重新构建验证。
+
+升级时先在 rc fork 完成同步与验证，再在 submodule 中检出选定提交，
+核对根补丁配置、更新本仓库 Cargo.lock 并执行上述构建检查。
+将 submodule 新提交指针、补丁配置和锁文件一并提交。
+后续的库接口提取改动应先提交到 rc fork，再更新本仓库指针。
+
+当前通过 path 依赖使用 rc 的公共库。为生命周期测试，submodule 中已增加
+remote-control 的 library target 和 Node 最小公开接口，尚未完成 Node 与应用的全面解耦，
+文件和终端服务接口也尚未提取。fork 改动未提交时，父仓库的 submodule 指针无法保存这些源码改动。

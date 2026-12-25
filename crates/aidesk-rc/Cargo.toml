@@ -1,0 +1,11 @@
+[package]
+name = "aidesk-rc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rc-ident.workspace = true
+rc-net.workspace = true
+rc-node.workspace = true
+rc-proto.workspace = true

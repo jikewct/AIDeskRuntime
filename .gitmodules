@@ -1,0 +1,3 @@
+[submodule "third_party/remote-control"]
+	path = third_party/remote-control
+	url = https://github.com/jikewct/remote-control.git

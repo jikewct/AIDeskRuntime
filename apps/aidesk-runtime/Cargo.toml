@@ -1,0 +1,8 @@
+[package]
+name = "aidesk-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aidesk-rc.workspace = true

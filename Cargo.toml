@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/aidesk-relay",
+    "apps/aidesk-server",
+    "apps/aidesk-runtime",
+    "crates/aidesk-rc",
+    "tests/remote-control",
+]
+default-members = [
+    "apps/aidesk-relay",
+    "apps/aidesk-server",
+    "apps/aidesk-runtime",
+    "crates/aidesk-rc",
+]
+exclude = ["third_party/remote-control"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+aidesk-rc = { path = "crates/aidesk-rc" }
+rc-ident = { path = "third_party/remote-control/crates/rc-ident" }
+rc-net = { path = "third_party/remote-control/crates/rc-net" }
+rc-node = { path = "third_party/remote-control/crates/rc-node" }
+rc-proto = { path = "third_party/remote-control/crates/rc-proto" }
+rc-relay = { path = "third_party/remote-control/apps/rc-relay", default-features = false }
+
+# Cargo uses patches from the root workspace. Keep these aligned with the
+# pinned remote-control workspace for packages used by AIDesk.
+[patch.crates-io]
+iroh = { path = "third_party/remote-control/vendor/iroh" }
+iroh-relay = { path = "third_party/remote-control/vendor/iroh-relay" }
+netdev = { path = "third_party/remote-control/vendor/netdev" }
+netwatch = { path = "third_party/remote-control/vendor/netwatch" }
+noq-proto = { path = "third_party/remote-control/vendor/noq-proto" }

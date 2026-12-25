@@ -1,0 +1,5 @@
+[package]
+name = "aidesk-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
