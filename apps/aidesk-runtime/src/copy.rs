@@ -1,4 +1,5 @@
-use aidesk_rc::{CommandClient, CopyOptions};
+use crate::command::CommandClient;
+use aidesk_rc::CopyOptions;
 use anyhow::{Result, bail};
 use clap::Args;
 

@@ -1,0 +1,139 @@
+# Runtime 本地 IPC
+
+`adrt host` 和大厅自建节点均提供本接口。账号、设备请求由 Runtime 的
+DeviceService 处理，远控请求仍交给 RcService；rc 不依赖这套账号协议。
+
+## 连接与帧格式
+
+1. 在目标 Runtime 的数据目录读取 `node-ipc.json`，包含 `address`、`token` 和 `endpoint_id`。
+2. 检查地址为回环地址、endpoint ID 与预期的本机身份一致，再建立 TCP 连接。
+3. 写入 32 字节原始 token，随后写入 4 字节大端无符号请求长度及 UTF-8 请求。
+4. 读取 4 字节大端响应长度及 UTF-8 响应，每次连接处理一个请求。
+
+请求最多 64 KiB，响应最多 4 MiB。Unix 发现文件权限为 0600。
+认证失败、非法长度及不受支持的旧 rc 命令直接关闭连接，不返回错误详情。
+不要将发现文件、token、登录密码或原始请求写入日志。
+
+rc 的制表符请求及原有超时规则不变。以 `{` 开头（允许前导空白）的请求进入
+Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表示 rc 协议版本。
+
+## JSON 请求与响应
+
+```json
+{"version":1,"id":"devices-1","method":"device.list","params":{}}
+```
+
+`version` 必须为整数 1，`id` 必须为 1～128 字节的字符串，`params` 默认为空对象。
+未知顶层字段、未知参数、错误参数类型均会被拒绝。
+
+成功响应只有 `result`，失败响应只有 `error`，均返回当前 API 版本和请求 ID：
+
+```json
+{"version":1,"id":"devices-1","result":[]}
+```
+
+```json
+{"version":1,"id":"devices-1","error":{"code":"not_authenticated","message":"Login is required"}}
+```
+
+无法提取有效 ID 时，错误响应的 `id` 为 `null`。服务端 HTTP 错误另带 `status`，
+不会透传服务端原始错误内容。设备码和服务端记录 ID 始终为字符串，保留前导零。
+
+## 方法
+
+| 方法 | params | result |
+| --- | --- | --- |
+| `runtime.info` | `{}` | API 版本、Runtime 版本、账号服务 origin、endpoint ID、支持的方法列表 |
+| `device.identity` | `{}` | 本机 `endpoint_id`、`key_path`，不含私钥 |
+| `auth.register` | `username`, `password` | 用户资料；注册后不会自动登录 |
+| `auth.login` | `username`, `password` | 用户资料；已有会话时要求先退出 |
+| `auth.restore` | `{}` | `{ "authenticated": true/false, "user": 用户资料或 null }` |
+| `auth.me` | `{}` | 经账号服务验证的当前用户资料 |
+| `auth.logout` | `{}` | `null`；撤销当前会话并清理本地凭据 |
+| `device.register` | `name` | 绑定或更新本机设备，返回设备资料 |
+| `device.list` | `{}` | 当前账号完整设备列表，自动获取所有分页 |
+| `device.get` | `device_code` | 设备资料 |
+| `device.rename` | `device_code`, `name` | 更新后的设备资料 |
+| `device.unbind` | `device_code` | `null`；解除账号绑定 |
+| `device.heartbeat` | `device_code` | 使用本机身份签名发送一次心跳，返回设备资料 |
+
+`device.register` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
+签名接口只允许 DeviceService 的设备挑战流程，不提供通用签名。
+除账号注册／登录、会话恢复／退出、本机身份和 Runtime 信息外，其余方法要求有效会话。
+`device.heartbeat` 只发送一次，本期没有自动注册、自动心跳或设备状态事件订阅。
+账号成员关系、重命名和解绑均不修改 rc 的控制授权、信任列表或现有远控会话。
+
+## 会话、并发与错误
+
+账号地址和代理设置取启动 host／大厅时的 `--server`、`--no-proxy` 配置。
+每个请求不接受自定义服务地址；先调用 `runtime.info` 核对连接到的 Runtime 配置。
+大厅附着到已有 host 时，IPC 的账号地址以 host 为准。
+
+会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号／设备操作
+重新读取并验证共享会话，识别另一终端的登录、退出及过期／撤销；请求不返回 access token。
+本机身份与登录账号无关，退出或解绑不会删除私钥。
+
+账号／设备操作串行执行，遇到正在处理的操作时立即返回 `busy`，不排队执行写操作。
+本机身份、Runtime 信息及旧 rc 请求不受此锁影响。正常停止等待已接收的账号／设备请求完成，
+不在会话保存或设备写入中途取消；旧 rc 长轮询会在停止时结束等待。
+
+本仓库 IPC 客户端对 JSON 响应等待 60 秒，HTTP 请求仍沿用 AuthClient 的单次请求超时。
+凭据授权提示或多页查询可能更久。连接断开／超时不表示操作没有执行，写操作不可自动重试；
+`id` 仅用于关联响应，不提供幂等去重。先查询状态，再决定是否重试。
+
+错误码：`invalid_request`、`unsupported_version`、`method_not_found`、`invalid_params`、
+`not_authenticated`、`already_authenticated`、`busy`、`credential_store_error`、`identity_error`、
+`network_error`、`protocol_error`、`configuration_error`、`forbidden`、`not_found`、`conflict`、
+`rate_limited`、`server_error`、`response_too_large`。
+
+## Python 连接示例
+
+下面的代码只输出设备响应，不输出发现文件中的 token。`expected_endpoint` 应来自
+AIDesk 已确认的本机身份。响应长度按字节计算，不按字符计算。
+
+```python
+import ipaddress
+import json
+import socket
+import struct
+from pathlib import Path
+
+
+def call(data_dir, expected_endpoint, method, params=None):
+    info = json.loads((Path(data_dir) / "node-ipc.json").read_text())
+    host, port = info["address"].rsplit(":", 1)
+    if not ipaddress.ip_address(host).is_loopback:
+        raise ValueError("IPC address must be loopback")
+    if info["endpoint_id"] != expected_endpoint:
+        raise ValueError("IPC identity mismatch")
+    request = json.dumps({
+        "version": 1, "id": "aidesk-1", "method": method,
+        "params": {} if params is None else params,
+    }).encode("utf-8")
+    if len(request) > 64 * 1024:
+        raise ValueError("IPC request too large")
+    with socket.create_connection((host, int(port)), timeout=10) as conn:
+        conn.settimeout(60)
+        conn.sendall(bytes(info["token"]) + struct.pack(">I", len(request)) + request)
+
+        def read_exact(size):
+            data = bytearray()
+            while len(data) < size:
+                chunk = conn.recv(size - len(data))
+                if not chunk:
+                    raise ConnectionError("IPC closed")
+                data.extend(chunk)
+            return data
+
+        size = struct.unpack(">I", read_exact(4))[0]
+        if size > 4 * 1024 * 1024:
+            raise ValueError("IPC response too large")
+        response = json.loads(read_exact(size))
+        if response["version"] != 1 or response["id"] != "aidesk-1":
+            raise ValueError("IPC response mismatch")
+        return response
+
+
+# call("/path/to/.aidesk", expected_endpoint, "runtime.info")
+# call("/path/to/.aidesk", expected_endpoint, "device.list")
+```

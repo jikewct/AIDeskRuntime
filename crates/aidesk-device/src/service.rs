@@ -82,6 +82,18 @@ impl DeviceService {
     pub fn current_user(&self) -> Option<&User> {
         self.session.as_ref().map(|s| &s.user)
     }
+
+    pub fn server_origin(&self) -> &str {
+        self.client.server_origin()
+    }
+
+    /// Re-read shared credentials after another CLI or UI has logged in/out.
+    /// Keep the prepared identity, but never retain an old account's snapshot.
+    pub async fn reload_session(&mut self) -> Result<bool, Error> {
+        self.session = None;
+        self.devices.clear();
+        self.restore_session().await
+    }
     /// In-memory snapshot from the last successful fetch or device operation.
     pub fn cached_devices(&self) -> &[Device] {
         &self.devices

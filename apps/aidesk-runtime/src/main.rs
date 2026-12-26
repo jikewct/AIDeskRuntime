@@ -1,11 +1,15 @@
 use aidesk_device::{AuthClient, ClientConfig, DeviceMetadata, DeviceService, KeyringSessionStore};
-use aidesk_rc::RcService;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
+use host::Host;
 use std::{path::PathBuf, sync::Arc};
 
+mod command;
 mod copy;
 mod desktop;
+mod device_api;
+mod host;
+mod ipc;
 mod lobby;
 mod terminal;
 mod view;
@@ -184,7 +188,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Identity => println!("{}", serde_json::to_string_pretty(&local_identity)?),
         Command::Host { allow } => {
             let shutdown = host_shutdown_signal()?;
-            let rc = RcService::start_with_allowed(&local_identity, &allow).await?;
+            let rc =
+                Host::start_with_allowed(Arc::new(device_api::DeviceApi::new(service)?), &allow)
+                    .await?;
             eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", rc.endpoint_id());
             let result = shutdown.await;
             rc.stop().await;

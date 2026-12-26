@@ -2,6 +2,8 @@ use anyhow::Result;
 
 #[cfg(feature = "desktop")]
 mod directory;
+#[cfg(feature = "desktop")]
+mod node;
 
 /// The lobby's native event loop owns the main thread, outside Tokio.
 pub(crate) fn run(cli: crate::Cli) -> Result<()> {
@@ -30,12 +32,13 @@ pub(crate) fn run(cli: crate::Cli) -> Result<()> {
             }
             None => DeviceService::new(client.clone(), Arc::new(KeyringSessionStore)),
         };
-        let identity = runtime.block_on(service.prepare_local_identity())?;
+        runtime.block_on(service.prepare_local_identity())?;
+        let devices = Arc::new(crate::device_api::DeviceApi::new(service)?);
         let directory =
             directory::Directory::start(&runtime, client, Arc::new(KeyringSessionStore));
         let state = directory.state.clone();
         let refresh = directory.refresh.clone();
-        aidesk_rc::Lobby::new(runtime, identity)
+        node::Lobby::new(runtime, devices)
             .with_directory(
                 Arc::new(move || state.read().unwrap().clone()),
                 Arc::new(move || refresh.notify_one()),

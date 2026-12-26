@@ -3,6 +3,9 @@
 目前提供账号、设备管理、签名心跳 CLI，以及 `host`、`exec`、`shell`、`cp`、`desktop`、`view` 和 `lobby` 命令。
 以下命令从 AIDeskRuntime 仓库根目录执行。
 
+供 AIDesk 使用的账号和设备本地接口见 [Runtime IPC 协议](IPC.md)。
+`host` 与大厅自建节点均提供版本化 JSON API，兼容已有远控 IPC。
+
 ## 编译与 adrt 别名
 
 ```bash
@@ -100,8 +103,10 @@ adrt --data-dir ~/.aidesk-test-host lobby
 当前大厅不提供账号登录表单、自动注册或账号心跳；需要先通过 CLI 登录和管理设备。
 
 同一数据目录只运行一个大厅和一个 Node：已有 ADRT host 时，大厅通过身份校验、
-随机凭据认证及协议版本检查后附着；没有 host 时由大厅启动 RcService，并提供相同的
+随机凭据认证及协议版本检查后附着；没有 host 时由大厅通过 Runtime 启动 RcService，并提供相同的
 `node-ipc.json`，供其他终端的 `exec`、`shell`、`cp`、`desktop` 和 `view` 使用。
+IPC 的监听、认证、发现文件和客户端由 Runtime 管理；RcService 只提供节点生命周期及请求入口。
+`host` 与大厅自建节点使用同一 Runtime 托管逻辑，协议和命令行为保持一致。
 这些账号设备命令仍需按原规则登录账号。附着的 host 也应使用当前版本；旧版 host
 不支持大厅 IPC 时，需要先停止并用新版本重启。
 

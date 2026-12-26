@@ -1,5 +1,6 @@
+use crate::command::CommandClient;
 use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
-use aidesk_rc::{CommandClient, ExecOptions, ShellKind};
+use aidesk_rc::{ExecOptions, ShellKind};
 use anyhow::{Result, bail, ensure};
 use clap::Args;
 use std::{path::PathBuf, sync::Arc};

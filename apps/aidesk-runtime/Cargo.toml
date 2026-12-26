@@ -14,7 +14,11 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+serde = { version = "1", features = ["derive"] }
+getrandom = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync"] }
 
 [dev-dependencies]
-tempfile = "3"
+rc-ident.workspace = true
+axum = "0.8"

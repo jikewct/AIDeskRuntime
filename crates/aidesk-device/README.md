@@ -72,6 +72,8 @@ Linux 构建需要相应 libdbus 开发依赖，运行需要可用的 D-Bus / Se
 退出成功后清理本地会话；网络故障时保留凭据，便于重试服务端撤销。
 登录后凭据保存失败会尝试撤销刚创建的服务端会话。
 `cached_devices()` 仅为内存快照，不表示实时在线状态，需调用 `refresh_devices()` 刷新。
+长期运行的宿主可使用 `reload_session()` 重新读取共享凭据、验证会话并清空旧设备快照；
+`server_origin()` 返回当前账号服务的规范化 origin。Runtime 通过 [本地 IPC](../../apps/aidesk-runtime/IPC.md) 暴露账号和设备接口。
 
 HTTP 请求默认 15 秒超时，不自动重试或跟随重定向，响应最多 1 MiB。
 支持 HTTPS，使用 Mozilla 信任根；使用环境代理，可通过 ClientConfig 关闭。
@@ -94,4 +96,4 @@ HTTP 测试覆盖会话恢复、分页、401 清理、挑战上下文检查、�
 自动测试注入 MemorySessionStore，不读写用户系统凭据。
 第四阶段的 [网页管理后台](../../apps/aidesk-server/ADMIN.md) 已提供用户与设备列表。
 第五阶段已增加 `DeviceService::heartbeat` 和 Runtime `heartbeat` 命令，见 [使用说明](../../deploy/README.md#心跳使用)。
-远程连接授权和 UI RPC 留待后续阶段。
+远程连接授权仍由 rc 管理，账号设备关系不会自动授予控制权限。
