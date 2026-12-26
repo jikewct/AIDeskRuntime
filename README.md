@@ -2,7 +2,7 @@
 
 AIDesk 的 Rust workspace，包含设备端 Runtime、账号后台和中继应用。
 已完成工程骨架、rc 库依赖接入、账号与设备服务，以及客户端 DeviceService。
-Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/`shell`、文件复制 `cp`、`desktop` 操作和可选的原生 `view` 查看器；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。`aidesk-relay` 直接复用 rc-relay，见 [中继说明](apps/aidesk-relay/README.md)。
+Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/`shell`、文件复制 `cp`、`desktop` 操作和可选的原生 `view` 查看器与 `lobby` 大厅；服务端提供 [网页管理后台](apps/aidesk-server/ADMIN.md)。`aidesk-relay` 直接复用 rc-relay，见 [中继说明](apps/aidesk-relay/README.md)。
 第五阶段已接入设备签名心跳，并提供 [Docker Compose 一键部署与验收](deploy/README.md)。
 
 | 路径 | 用途 |
