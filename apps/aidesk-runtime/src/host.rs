@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub(crate) struct Host {
     rc: RcService,
+    devices: Arc<DeviceApi>,
     ipc: crate::ipc::Server,
     heartbeat: crate::heartbeat::Heartbeat,
 }
@@ -38,8 +39,14 @@ impl Host {
                 return Err(error.context("start AIDesk local IPC"));
             }
         };
-        let heartbeat = crate::heartbeat::Heartbeat::start(devices);
-        Ok(Self { rc, ipc, heartbeat })
+        devices.set_peer_sync(Some(rc.account_peer_sync()));
+        let heartbeat = crate::heartbeat::Heartbeat::start(devices.clone());
+        Ok(Self {
+            rc,
+            devices,
+            ipc,
+            heartbeat,
+        })
     }
 
     pub(crate) fn endpoint_id(&self) -> String {
@@ -53,6 +60,7 @@ impl Host {
 
     pub(crate) async fn stop(&self) {
         self.heartbeat.stop().await;
+        self.devices.set_peer_sync(None);
         self.ipc.stop().await;
         self.rc.stop().await;
     }
