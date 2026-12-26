@@ -4,6 +4,7 @@ use crate::{
     client::{now, valid_token, validate_id},
     default_data_dir,
 };
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 pub struct DeviceService {
@@ -221,6 +222,7 @@ impl DeviceService {
             .register_device(&session, &identity, metadata)
             .await;
         let device = self.checked(result).await?;
+        self.remember_local_registration().await?;
         self.cache(device.clone());
         Ok(device)
     }
@@ -264,9 +266,12 @@ impl DeviceService {
         self.checked(result).await
     }
 
-    /// Refresh shared credentials and membership before reporting this identity.
-    /// A missing binding is deliberately not recreated: explicit unbinds persist.
-    pub async fn heartbeat_local_device(&mut self) -> Result<Option<Device>, Error> {
+    /// Register a new local identity on first use, then maintain its presence.
+    /// Remember known bindings across restarts so explicit unbinds persist.
+    pub async fn heartbeat_local_device(
+        &mut self,
+        metadata: &DeviceMetadata,
+    ) -> Result<Option<Device>, Error> {
         if !self.reload_session().await? {
             return Err(Error::NotAuthenticated);
         }
@@ -277,10 +282,68 @@ impl DeviceService {
             .iter()
             .find(|device| device.endpoint_id == endpoint)
             .map(|device| device.device_code.clone());
-        match code {
-            Some(code) => self.heartbeat(&code).await.map(Some),
-            None => Ok(None),
-        }
+        let code = match code {
+            Some(code) => {
+                self.remember_local_registration().await?;
+                code
+            }
+            None => {
+                let marker = self.local_registration_marker()?;
+                let known = tokio::task::spawn_blocking(move || marker.try_exists())
+                    .await
+                    .map_err(|_| IdentityError::InitializationFailed)?
+                    .map_err(IdentityError::from)?;
+                if known {
+                    return Ok(None);
+                }
+                self.register_local_device(metadata).await?.device_code
+            }
+        };
+        self.heartbeat(&code).await.map(Some)
+    }
+
+    fn local_registration_marker(&self) -> Result<PathBuf, Error> {
+        let identity = self
+            .local_device_info()
+            .ok_or(IdentityError::InitializationFailed)?;
+        let user = self.current_user().ok_or(Error::NotAuthenticated)?;
+        let origin: String = Sha256::digest(self.server_origin().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(identity
+            .key_path
+            .with_file_name("registrations")
+            .join(format!("{origin}-{}-{}", user.id, identity.endpoint_id)))
+    }
+
+    async fn remember_local_registration(&self) -> Result<(), Error> {
+        let marker = self.local_registration_marker()?;
+        tokio::task::spawn_blocking(move || -> Result<(), IdentityError> {
+            let mut directory = std::fs::DirBuilder::new();
+            directory.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                directory.mode(0o700);
+            }
+            directory.create(marker.parent().ok_or(IdentityError::InitializationFailed)?)?;
+            let mut file = std::fs::OpenOptions::new();
+            file.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                file.mode(0o600);
+            }
+            match file.open(marker) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .await
+        .map_err(|_| IdentityError::InitializationFailed)??;
+        Ok(())
     }
 
     pub async fn heartbeat(&mut self, code: &str) -> Result<Device, Error> {
