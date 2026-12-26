@@ -16,6 +16,9 @@ pub use remote_control::embedded::{audio_agent, host_process};
 pub use terminal::EmbeddedView;
 pub use terminal::{CopyOptions, ExecOptions, GuiRequest, ShellKind, ShotOptions};
 
+/// Verified account membership, separate from persisted remote-control grants.
+pub type AccountPeerSync = std::sync::Arc<dyn Fn(&[String]) -> Result<()> + Send + Sync>;
+
 pub struct RcService {
     node: Node,
 }
@@ -60,6 +63,18 @@ impl RcService {
     pub fn request_handler(&self) -> embedded::NodeRequest {
         let node = self.node.clone();
         std::sync::Arc::new(move |request| Ok(node.request(request)))
+    }
+
+    pub fn account_peer_sync(&self) -> AccountPeerSync {
+        let node = self.node.clone();
+        std::sync::Arc::new(move |peers| {
+            let peers = peers
+                .iter()
+                .map(|id| id.parse())
+                .collect::<Result<Vec<_>, _>>()?;
+            node.set_account_peers(&peers);
+            Ok(())
+        })
     }
 
     pub fn endpoint_id(&self) -> String {

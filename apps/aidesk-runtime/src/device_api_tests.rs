@@ -103,7 +103,7 @@ async fn list(State(s): State<Mock>, Query(q): Query<HashMap<String, String>>) -
         return Json(json!({"devices":[device(&"11".repeat(32), CODE)],"next_cursor":null}));
     }
     if q.contains_key("after_id") {
-        Json(json!({"devices":[device(&s.endpoint,"0000000002")],"next_cursor":null}))
+        Json(json!({"devices":[device(&"11".repeat(32),"0000000002")],"next_cursor":null}))
     } else {
         Json(json!({"devices":[device(&s.endpoint,CODE)],"next_cursor":"1"}))
     }
@@ -522,5 +522,23 @@ async fn first_start_registers_then_heartbeats_and_remembers_explicit_unbinding(
     ensure!(registration["result"]["device_code"] == CODE);
     ensure!(restarted.heartbeat_tick().await.unwrap().unwrap().online);
     ensure!(f.mock.registrations.load(Ordering::SeqCst) == 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_membership_reaches_node_and_is_cleared_after_logout() -> Result<()> {
+    let f = Fixture::new().await?;
+    let updates = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let received = updates.clone();
+    f.api.set_peer_sync(Some(Arc::new(move |peers| {
+        received.lock().unwrap().push(peers.to_vec());
+        Ok(())
+    })));
+    f.login().await?;
+    f.api.heartbeat_tick().await.unwrap();
+    ensure!(updates.lock().unwrap().last() == Some(&vec!["11".repeat(32)]));
+    f.store.clear(&f.api.origin)?;
+    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
+    ensure!(updates.lock().unwrap().last().unwrap().is_empty());
     Ok(())
 }

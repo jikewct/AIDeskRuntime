@@ -30,6 +30,7 @@ pub(crate) struct DeviceApi {
     identity: LocalDeviceInfo,
     origin: String,
     heartbeat: std::sync::RwLock<crate::heartbeat::Status>,
+    peer_sync: std::sync::RwLock<Option<aidesk_rc::AccountPeerSync>>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +249,7 @@ impl DeviceApi {
             identity,
             origin,
             heartbeat: std::sync::RwLock::new(crate::heartbeat::Status::default()),
+            peer_sync: std::sync::RwLock::new(None),
         })
     }
 
@@ -332,11 +334,24 @@ impl DeviceApi {
         }
         // CLI and lobby share the same origin-scoped credential store. Do not
         // continue using a session that another process has logged out/replaced.
-        let authenticated = service.reload_session().await?;
+        let previous_user = service.current_user().map(|user| user.id.clone());
+        let authenticated = match service.reload_session().await {
+            Ok(authenticated) => authenticated,
+            Err(error) => {
+                self.sync_account_peers(&[])?;
+                return Err(error.into());
+            }
+        };
+        if !authenticated
+            || previous_user.as_deref() != service.current_user().map(|user| user.id.as_str())
+        {
+            self.sync_account_peers(&[])?;
+        }
         match operation {
             Operation::Login(p) => Ok(json!(service.login(&p.username, &p.password).await?)),
             Operation::Logout => {
                 service.logout().await?;
+                self.sync_account_peers(&[])?;
                 Ok(Value::Null)
             }
             Operation::Restore => {
@@ -354,9 +369,14 @@ impl DeviceApi {
                     })
                     .await?
             )),
-            Operation::List => Ok(json!(service.refresh_devices().await?)),
+            Operation::List => {
+                let devices = service.refresh_devices().await?.to_vec();
+                self.sync_directory_peers(&devices)?;
+                Ok(json!(devices))
+            }
             Operation::Directory => {
                 let devices = service.refresh_devices().await?.to_vec();
+                self.sync_directory_peers(&devices)?;
                 Ok(json!({"user": service.current_user(), "devices": devices}))
             }
             Operation::Get(p) => Ok(json!(service.device(&p.device_code).await?)),
@@ -390,7 +410,7 @@ impl DeviceApi {
         let mut service = self.service.try_lock().map_err(|_| {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
-        service
+        let result = service
             .heartbeat_local_device(&DeviceMetadata {
                 name: match std::env::consts::OS {
                     "macos" => "Mac",
@@ -402,8 +422,49 @@ impl DeviceApi {
                 platform: std::env::consts::OS.into(),
                 runtime_version: env!("CARGO_PKG_VERSION").into(),
             })
-            .await
-            .map_err(Into::into)
+            .await;
+        match &result {
+            Ok(Some(_)) => self.sync_directory_peers(service.cached_devices())?,
+            _ => self.sync_account_peers(&[])?,
+        }
+        result.map_err(Into::into)
+    }
+
+    pub(crate) fn set_peer_sync(&self, sync: Option<aidesk_rc::AccountPeerSync>) {
+        let mut current = self.peer_sync.write().unwrap();
+        if let Some(previous) = current.take() {
+            let _ = previous(&[]);
+        }
+        *current = sync;
+    }
+
+    fn sync_directory_peers(
+        &self,
+        devices: &[aidesk_device::Device],
+    ) -> std::result::Result<(), ApiError> {
+        // An unbound local identity must not act as an account member.
+        let peers = if devices
+            .iter()
+            .any(|device| device.endpoint_id == self.identity.endpoint_id)
+        {
+            devices
+                .iter()
+                .filter(|device| device.endpoint_id != self.identity.endpoint_id)
+                .map(|device| device.endpoint_id.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        self.sync_account_peers(&peers)
+    }
+
+    fn sync_account_peers(&self, peers: &[String]) -> std::result::Result<(), ApiError> {
+        if let Some(sync) = self.peer_sync.read().unwrap().as_ref() {
+            sync(peers).map_err(|_| {
+                ApiError::new("identity_error", "Cannot update account peer discovery")
+            })?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
