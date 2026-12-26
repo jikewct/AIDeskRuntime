@@ -60,8 +60,9 @@ impl Server {
                 };
                 let node = node.clone();
                 tokio::spawn(async move {
-                    // Invalid or timed-out clients are disconnected without logging untrusted requests.
-                    let _ = tokio::time::timeout(WAIT, async {
+                    // Authenticate and bound the input before allowing a longer
+                    // lobby snapshot wait. Invalid clients receive no reply.
+                    let request = tokio::time::timeout(WAIT, async {
                         let mut supplied = [0; 32];
                         stream.read_exact(&mut supplied).await?;
                         ensure!(supplied == token, "invalid local IPC token");
@@ -70,23 +71,12 @@ impl Server {
                         let mut bytes = vec![0; len];
                         stream.read_exact(&mut bytes).await?;
                         let request = String::from_utf8(bytes)?;
-                        // Only authenticated session clients use this endpoint.
-                        ensure!(
-                            matches!(
-                                request.split('\t').next(),
-                                Some(
-                                    "peek"
-                                        | "dial"
-                                        | "proof"
-                                        | "term-proxy"
-                                        | "version"
-                                        | "dial-live-wan"
-                                        | "dial-live-direct"
-                                        | "direct-seen"
-                                )
-                            ),
-                            "unsupported local IPC request"
-                        );
+                        ensure!(request_allowed(&request), "unsupported local IPC request");
+                        Ok::<_, anyhow::Error>(request)
+                    })
+                    .await;
+                    let Ok(Ok(request)) = request else { return };
+                    let _ = tokio::time::timeout(request_wait(&request), async {
                         let reply =
                             tokio::task::spawn_blocking(move || node.request(&request)).await?;
                         ensure!(reply.len() <= LIMIT, "local IPC reply too large");
@@ -133,7 +123,7 @@ impl Client {
         ensure!(request.len() <= 64 * 1024, "local IPC request too large");
         let mut stream = TcpStream::connect_timeout(&self.address, WAIT)
             .context("cannot contact AIDesk host; run adrt host with the same data directory")?;
-        stream.set_read_timeout(Some(WAIT))?;
+        stream.set_read_timeout(Some(request_wait(request)))?;
         stream.set_write_timeout(Some(WAIT))?;
         stream.write_all(&self.token)?;
         stream.write_all(&(request.len() as u32).to_be_bytes())?;
@@ -145,5 +135,65 @@ impl Client {
         let mut reply = vec![0; size];
         stream.read_exact(&mut reply)?;
         Ok(String::from_utf8(reply)?)
+    }
+}
+
+// The lobby uses the same owner-authenticated channel as the CLI. Do not
+// forward rc service, updater, plugin or driver management requests.
+fn request_allowed(request: &str) -> bool {
+    let mut fields = request.split('\t');
+    match fields.next().unwrap_or("") {
+        "set" => matches!(
+            fields.next(),
+            Some("public" | "host-only" | "hide-trans-tip" | "ai-admin")
+        ),
+        "peek" | "snapshot" | "wait-snapshot" | "lobby-closed" | "ipc-version" | "version"
+        | "dial" | "proof" | "dial-proof" | "term-proxy" | "dial-live-wan" | "dial-live-direct"
+        | "direct-seen" | "file-action" | "file-text" | "set-file-save-dir"
+        | "disconnect-files" | "code" | "batch-code" | "batch-code-reuse" | "batch-revoke"
+        | "revoke" | "paste" | "rename" | "set-group" | "rename-group" | "reorder-groups"
+        | "remove" | "revoke-device" | "auto" | "remember" | "agree" | "refuse"
+        | "cancel-remember" | "retry" | "clear-addrs" | "hotkeys" | "set-hotkeys" | "set-name"
+        | "set-language" | "set-theme" | "set-theme-axes" | "relay-probe" | "relay-claim"
+        | "relay-use" | "relay-no-primary" | "relay-remove" | "disconnect" | "dismiss"
+        | "unsuggest" => true,
+        _ => false,
+    }
+}
+
+fn request_wait(request: &str) -> Duration {
+    remote_control::embedded::request_timeout(request, WAIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lobby_requests_allow_ui_operations_but_not_rc_lifecycle_management() {
+        for line in [
+            "snapshot\t42-0\tfile-text",
+            "ipc-version",
+            "paste\trc1-test",
+            "set\tpublic\t0",
+            "set-name\tWorkstation",
+        ] {
+            assert!(request_allowed(line), "{line}");
+        }
+        for line in [
+            "prepare-update",
+            "admin-trigger-update\tpeer",
+            "easytier-install",
+            "vdisplay-add\t1920\t1080",
+            "set\tboot\t1",
+            "set\tlan\t1",
+            "set\tlock\t1",
+        ] {
+            assert!(!request_allowed(line), "{line}");
+        }
+        assert!(request_wait("wait-snapshot\t1\t42-0\tfile-text\ttray") > Duration::from_secs(30));
+        assert_eq!(request_wait("peek"), WAIT);
+        assert_eq!(request_wait("code"), Duration::from_secs(60));
+        assert_eq!(request_wait("relay-claim\tcode"), Duration::from_secs(60));
     }
 }
