@@ -1,5 +1,5 @@
-use crate::command::CommandClient;
 use aidesk_rc::{GuiRequest, ShotOptions};
+use aidesk_runtime::RuntimeClient;
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ impl DesktopCommand {
         }
     }
 
-    pub(crate) fn run(self, client: CommandClient, endpoint_id: &str) -> Result<i32> {
+    pub(crate) fn run(self, client: RuntimeClient, endpoint_id: &str) -> Result<i32> {
         match self {
             Self::Windows {
                 filter, wait, json, ..

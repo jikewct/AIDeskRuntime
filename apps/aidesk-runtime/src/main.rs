@@ -1,34 +1,29 @@
 use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
+use aidesk_runtime::{Host, RuntimeClient};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use host::Host;
+use remote::Remote;
 use std::{path::PathBuf, sync::Arc};
 
-mod command;
 mod copy;
 mod desktop;
 #[cfg(feature = "desktop")]
 mod desktop_bridge;
-mod device_api;
-mod heartbeat;
-mod host;
-mod ipc;
-mod lobby;
-mod runtime_client;
+mod remote;
 mod terminal;
 mod view;
 
 #[derive(Parser)]
 #[command(about = "AIDesk device client and communication host")]
 struct Cli {
-    /// Account server for a new host/lobby. Business commands use the running Host's configuration.
+    /// Account server for a new host. Business commands use the running Host's configuration.
     #[arg(
         long,
         env = "AIDESK_SERVER_URL",
         default_value = "http://127.0.0.1:8080"
     )]
     server: String,
-    /// Disable proxy environment variables when starting a host/lobby.
+    /// Disable proxy environment variables when starting a host.
     #[arg(long, global = true)]
     no_proxy: bool,
     /// Local device data directory; defaults to ~/.aidesk.
@@ -59,19 +54,13 @@ enum Command {
         #[arg(long)]
         allow: Vec<String>,
     },
-    /// Run a command on a device belonging to the current account.
-    Exec(terminal::ExecArgs),
-    /// Open an interactive remote shell in this terminal.
-    Shell {
-        device_code: String,
-    },
-    /// Copy between a local path and device_code:path.
-    Cp(copy::CopyArgs),
-    #[command(subcommand)]
-    Desktop(desktop::DesktopCommand),
-    /// Open the remote desktop in a native window (requires a desktop build).
-    View(view::ViewArgs),
-    /// Open the native lobby and tray (requires a desktop build; no login required).
+    /// Check the local Host over IPC without contacting the account server.
+    HostStatus,
+    /// Stop the Host for this data directory and wait for IPC cleanup.
+    HostStop,
+    #[command(flatten)]
+    Remote(Remote),
+    /// Open the native lobby and tray (requires a desktop build and a running host).
     Lobby,
     #[cfg(feature = "desktop")]
     #[command(name = "__rc-view", hide = true)]
@@ -119,130 +108,167 @@ fn main() -> Result<()> {
     #[cfg(feature = "desktop")]
     if matches!(
         &cli.command,
-        Command::Lobby | Command::View(_) | Command::RcView { .. }
+        Command::Lobby | Command::Remote(Remote::View(_)) | Command::RcView { .. }
     ) {
         desktop_bridge::install()?;
     }
     #[cfg(feature = "desktop")]
     if let Some(result) = view::run_internal(&cli.command) {
-        let code = match result {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("{error:#}");
-                255
-            }
-        };
-        std::process::exit(code);
+        exit_command(result);
     }
     #[cfg(not(feature = "desktop"))]
-    if matches!(&cli.command, Command::View(_)) {
+    if matches!(&cli.command, Command::Remote(Remote::View(_))) {
         anyhow::bail!(
             "view requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
         );
     }
-    if matches!(&cli.command, Command::Lobby) {
-        return lobby::run(cli);
-    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    if matches!(
-        &cli.command,
-        Command::Exec(_)
-            | Command::Shell { .. }
-            | Command::Cp(_)
-            | Command::Desktop(_)
-            | Command::View(_)
-    ) {
-        let prepared = runtime.block_on(terminal::prepare(&cli));
-        drop(runtime);
-        let code = match prepared.and_then(|prepared| terminal::run(cli.command, prepared)) {
-            Ok(code) => code,
-            Err(error) => {
-                eprintln!("{error:#}");
-                255
+    match cli.command {
+        Command::Lobby => {
+            #[cfg(not(feature = "desktop"))]
+            anyhow::bail!(
+                "lobby requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
+            );
+            #[cfg(feature = "desktop")]
+            {
+                let client = runtime.block_on(RuntimeClient::connect(cli.data_dir.as_deref()))?;
+                aidesk_runtime::lobby::run(&runtime, client)
             }
-        };
-        std::process::exit(code);
+        }
+        Command::Remote(command) => exit_command(command.run(cli.data_dir.as_deref(), runtime)),
+        Command::HostStop => runtime.block_on(stop_host(cli.data_dir)),
+        Command::Host { allow } => {
+            let run =
+                move || runtime.block_on(run_host(cli.server, cli.no_proxy, cli.data_dir, allow));
+            #[cfg(feature = "desktop")]
+            return aidesk_rc::host_process(run);
+            #[cfg(not(feature = "desktop"))]
+            run()
+        }
+        Command::Identity => {
+            let dir = match cli.data_dir {
+                Some(dir) => dir,
+                None => aidesk_device::default_data_dir()?,
+            };
+            let key_path = std::path::absolute(dir.join("device.key"))?;
+            let identity = aidesk_device::DeviceIdentity::load_or_create(&key_path)?;
+            print_json(aidesk_device::LocalDeviceInfo {
+                key_path,
+                endpoint_id: identity.endpoint_id(),
+            })
+        }
+        _ => runtime.block_on(run_account(cli)),
     }
-    #[cfg(feature = "desktop")]
-    if matches!(&cli.command, Command::Host { .. }) {
-        return aidesk_rc::host_process(move || runtime.block_on(run(cli)));
-    }
-    runtime.block_on(run(cli))
 }
 
-async fn run(cli: Cli) -> Result<()> {
-    // Only bootstrap creates an account service or initializes an identity.
-    if matches!(&cli.command, Command::Host { .. } | Command::Identity) {
-        let mut config = ClientConfig::new(cli.server);
-        config.use_proxy_env = !cli.no_proxy;
-        let client = AuthClient::new(config)?;
-        let service = match cli.data_dir {
-            Some(data_dir) => {
-                DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), data_dir)
-                    .await?
-            }
-            None => DeviceService::new(client, Arc::new(KeyringSessionStore)).await?,
-        };
-        let identity = service.local_device_info();
-        if let Command::Host { allow } = cli.command {
-            let shutdown = host_shutdown_signal()?;
-            let host =
-                Host::start_with_allowed(Arc::new(device_api::DeviceApi::new(service)), &allow)
-                    .await?;
-            eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
-            let result = shutdown.await;
-            host.stop().await;
-            return result;
-        }
-        println!("{}", serde_json::to_string_pretty(&identity)?);
+fn exit_command(result: Result<i32>) -> ! {
+    std::process::exit(result.unwrap_or_else(|error| {
+        eprintln!("{error:#}");
+        255
+    }))
+}
+
+async fn run_host(
+    server: String,
+    no_proxy: bool,
+    data_dir: Option<PathBuf>,
+    allow: Vec<String>,
+) -> Result<()> {
+    let mut config = ClientConfig::new(server);
+    config.use_proxy_env = !no_proxy;
+    let client = AuthClient::new(config)?;
+    let store = Arc::new(KeyringSessionStore);
+    let service = match data_dir {
+        Some(dir) => DeviceService::with_data_dir(client, store, dir).await?,
+        None => DeviceService::new(client, store).await?,
+    };
+    let shutdown = host_shutdown_signal()?;
+    let host = Host::start(service, &allow).await?;
+    eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
+    let result = tokio::select! {
+        result = shutdown => result,
+        _ = host.stop_requested() => Ok(()),
+    };
+    host.stop().await;
+    result
+}
+
+async fn stop_host(data_dir: Option<PathBuf>) -> Result<()> {
+    let dir = match data_dir {
+        Some(dir) => dir,
+        None => aidesk_device::default_data_dir()?,
+    };
+    let descriptor = dir.join("node-ipc.json");
+    if !descriptor.try_exists()? {
         return Ok(());
     }
+    let client = RuntimeClient::connect(Some(&dir)).await?;
+    client.request_stop().await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    // IPC drains before rc releases the device lock. Wait for both so a
+    // subsequent start can immediately reuse the same identity.
+    let lock = dir.join("device.key.online");
+    while descriptor.try_exists()? || node_locked(&lock)? {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Host shutdown timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
 
-    let host = runtime_client::RuntimeClient::connect(cli.data_dir.as_deref()).await?;
-    use serde_json::json;
+fn node_locked(path: &std::path::Path) -> Result<bool> {
+    let file = match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => return Ok(true), // sharing violation
+        Err(e) => return Err(e.into()),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+async fn run_account(cli: Cli) -> Result<()> {
+    let host = RuntimeClient::connect(cli.data_dir.as_deref()).await?;
     let registering = matches!(&cli.command, Command::RegisterAccount { .. });
-    let output = match cli.command {
+    match cli.command {
         Command::RegisterAccount { username } | Command::Login { username } => {
             eprintln!("Account server (Host): {}", host.server_origin());
             let password = rpassword::prompt_password("Account password (12-128 characters): ")?;
-            let method = if registering {
-                "auth.register"
+            if registering {
+                print_json(host.register(&username, &password).await?)
             } else {
-                "auth.login"
-            };
-            host.request(method, json!({"username": username, "password": password}))
-                .await?
+                print_json(host.login(&username, &password).await?)
+            }
         }
-        Command::Logout => host.request("auth.logout", json!({})).await?,
-        Command::Me => host.request("auth.me", json!({})).await?,
-        Command::Devices => host.request("device.list", json!({})).await?,
-        Command::DeviceCode => host.request("device.code", json!({})).await?,
-        Command::BindDevice => host.request("device.bind", json!({})).await?,
-        Command::ShowDevice { device_code } => {
-            host.request("device.get", json!({"device_code":device_code}))
-                .await?
+        Command::Logout => host.logout().await,
+        Command::HostStatus => print_json(host.info().await?),
+        Command::Me => print_json(host.me().await?),
+        Command::Devices => print_json(host.list_devices().await?),
+        Command::DeviceCode => {
+            print_json(serde_json::json!({"device_code":host.get_device_code().await?}))
         }
+        Command::BindDevice => print_json(host.bind_device().await?),
+        Command::ShowDevice { device_code } => print_json(host.device(&device_code).await?),
         Command::RenameDevice { device_code, name } => {
-            host.request(
-                "device.rename",
-                json!({"device_code":device_code,"name":name}),
-            )
-            .await?
+            print_json(host.rename_device(&device_code, &name).await?)
         }
-        Command::UnbindDevice { device_code } => {
-            host.request("device.unbind", json!({"device_code":device_code}))
-                .await?
-        }
-        Command::Heartbeat => host.request("device.heartbeat", json!({})).await?,
-        _ => unreachable!(
-            "bootstrap, desktop and remote commands are dispatched before account requests"
-        ),
-    };
-    if !output.is_null() {
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        Command::UnbindDevice { device_code } => host.unbind_device(&device_code).await,
+        Command::Heartbeat => print_json(host.heartbeat().await?),
+        _ => unreachable!("non-account commands are dispatched before account requests"),
     }
+}
+
+fn print_json(value: impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
 

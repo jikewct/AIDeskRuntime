@@ -1,10 +1,7 @@
-use crate::command::CommandClient;
 use aidesk_rc::{ExecOptions, ShellKind};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use clap::Args;
 use std::path::PathBuf;
-
-use crate::{Cli, Command};
 
 #[derive(Args)]
 pub(crate) struct ExecArgs {
@@ -35,67 +32,28 @@ pub(crate) struct ExecArgs {
     command: Vec<String>,
 }
 
-pub(crate) struct Prepared {
-    client: CommandClient,
-    endpoint_id: String,
-    name: String,
-}
-
-pub(crate) async fn prepare(cli: &Cli) -> Result<Prepared> {
-    let code = match &cli.command {
-        Command::Exec(args) => {
-            ShellKind::parse(&args.shell)?;
-            ensure!(
-                args.stdin || args.file.is_some() || !args.command.join(" ").trim().is_empty(),
-                "provide a command, or pass a script via --stdin / --file"
-            );
-            &args.device_code
-        }
-        Command::Shell { device_code } => device_code,
-        Command::Cp(args) => args.device_code()?,
-        Command::Desktop(args) => args.device_code(),
-        Command::View(args) => &args.device_code,
-        _ => bail!("not a terminal command"),
-    };
-    ensure!(
-        code.len() == 10 && code.bytes().all(|c| c.is_ascii_digit()),
-        "device code must contain exactly 10 digits"
-    );
-    let runtime = crate::runtime_client::RuntimeClient::connect(cli.data_dir.as_deref()).await?;
-    let device: aidesk_device::Device = serde_json::from_value(
-        runtime
-            .request("device.get", serde_json::json!({"device_code":code}))
-            .await?,
-    )?;
-    let client = CommandClient::from_runtime(runtime);
-    Ok(Prepared {
-        client,
-        endpoint_id: device.endpoint_id,
-        name: device.name,
-    })
-}
-
-pub(crate) fn run(command: Command, prepared: Prepared) -> Result<i32> {
-    match command {
-        Command::Exec(args) => prepared.client.exec(
-            &prepared.endpoint_id,
-            &args.command.join(" "),
+impl ExecArgs {
+    pub fn parse(self) -> Result<(String, String, ExecOptions)> {
+        let shell = ShellKind::parse(&self.shell)?;
+        let command = self.command.join(" ");
+        ensure!(
+            self.stdin || self.file.is_some() || !command.trim().is_empty(),
+            "provide a command, or pass a script via --stdin / --file"
+        );
+        Ok((
+            self.device_code,
+            command,
             ExecOptions {
-                cwd: args.cwd,
-                shell: ShellKind::parse(&args.shell)?,
-                stdin_script: args.stdin,
-                script_file: args.file,
-                timeout_secs: args.timeout,
-                detach: args.detach,
-                admin: args.admin,
-                max_output: args.max_output,
-                json: args.json,
+                cwd: self.cwd,
+                shell,
+                stdin_script: self.stdin,
+                script_file: self.file,
+                timeout_secs: self.timeout,
+                detach: self.detach,
+                admin: self.admin,
+                max_output: self.max_output,
+                json: self.json,
             },
-        ),
-        Command::Shell { .. } => prepared.client.shell(&prepared.endpoint_id),
-        Command::Cp(args) => args.run(prepared.client, &prepared.endpoint_id),
-        Command::Desktop(args) => args.run(prepared.client, &prepared.endpoint_id),
-        Command::View(args) => args.run(prepared.client, &prepared.endpoint_id, &prepared.name),
-        _ => bail!("not a terminal command"),
+        ))
     }
 }

@@ -28,7 +28,13 @@ pub(crate) struct Client {
     endpoint_id: String,
 }
 
-pub(crate) struct Server(Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>, TempPath)>>);
+pub(crate) struct Server(Mutex<Option<ListenerState>>);
+
+struct ListenerState {
+    shutdown: oneshot::Sender<()>,
+    worker: JoinHandle<()>,
+    path: TempPath,
+}
 
 impl Server {
     pub(crate) async fn start(
@@ -131,12 +137,21 @@ impl Server {
             let _ = closing.send(true);
             while connections.join_next().await.is_some() {}
         });
-        Ok(Self(Mutex::new(Some((shutdown, worker, path)))))
+        Ok(Self(Mutex::new(Some(ListenerState {
+            shutdown,
+            worker,
+            path,
+        }))))
     }
 
     pub(crate) async fn stop(&self) {
         let state = self.0.lock().unwrap().take();
-        if let Some((shutdown, worker, path)) = state {
+        if let Some(ListenerState {
+            shutdown,
+            worker,
+            path,
+        }) = state
+        {
             let _ = shutdown.send(());
             let _ = worker.await;
             if let Err(error) = path.close() {
@@ -148,13 +163,14 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if let Some((shutdown, _, _)) = self.0.lock().unwrap().take() {
+        if let Some(ListenerState { shutdown, .. }) = self.0.lock().unwrap().take() {
             let _ = shutdown.send(());
         }
     }
 }
 
 impl Client {
+    #[cfg(test)]
     pub(crate) fn load(key: &Path, endpoint_id: &str) -> Result<Self> {
         let client = Self::discover(key)?;
         ensure!(

@@ -1,4 +1,4 @@
-use crate::command::CommandClient;
+use aidesk_runtime::RuntimeClient;
 use anyhow::Result;
 use clap::Args;
 use std::{net::SocketAddr, path::PathBuf};
@@ -31,7 +31,7 @@ pub(crate) struct ViewArgs {
 }
 
 impl ViewArgs {
-    pub(crate) fn run(self, client: CommandClient, endpoint_id: &str, name: &str) -> Result<i32> {
+    pub(crate) fn run(self, client: RuntimeClient, endpoint_id: &str, name: &str) -> Result<i32> {
         #[cfg(not(feature = "desktop"))]
         {
             let _ = (self, client, endpoint_id, name);
@@ -47,7 +47,7 @@ impl ViewArgs {
                 "view".into(),
                 endpoint_id.into(),
                 "--key".into(),
-                client.key_path().as_os_str().to_owned(),
+                client.identity().key_path.as_os_str().to_owned(),
                 format!("--name={name}").into(),
             ];
             for addr in self.addr {
@@ -90,12 +90,12 @@ pub(crate) fn run_internal(command: &crate::Command) -> Option<Result<i32>> {
             let command = aidesk_rc::EmbeddedView::try_parse_from(
                 std::iter::once(std::ffi::OsString::from("view")).chain(arguments.iter().cloned()),
             )?;
-            let client = CommandClient::from_key(command.key()?.to_owned())?;
+            let client = RuntimeClient::from_key(command.key()?.to_owned())?;
             client.view(command)?;
             Ok(0)
         })()),
         crate::Command::RcShell { key, endpoint_id } => {
-            Some(CommandClient::from_key(key.clone()).and_then(|client| client.shell(endpoint_id)))
+            Some(RuntimeClient::from_key(key.clone()).and_then(|client| client.shell(endpoint_id)))
         }
         crate::Command::AudioAgent => Some(aidesk_rc::audio_agent().map(|()| 0)),
         #[cfg(target_os = "macos")]

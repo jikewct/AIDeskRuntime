@@ -6,13 +6,13 @@
 以下命令从 AIDeskRuntime 仓库根目录执行。
 
 供 AIDesk 使用的账号和设备本地接口见 [Runtime IPC 协议](IPC.md)。
-`host` 与大厅自建节点均提供版本化 JSON API，兼容已有远控 IPC。
+`host` 提供版本化 JSON API，兼容已有远控 IPC。
 
 账号和设备 CLI、远控命令的设备码查询均通过本地 Host API 执行。
-请先在一个终端运行 `adrt host`（或启动拥有节点的 `adrt lobby`），再在另一个终端登录、管理设备或执行远控。
+请先在一个终端运行 `adrt host`，再在另一个终端登录、管理设备或执行远控。
 这些业务命令使用同一数据目录下 Host 的账号服务器、代理设置和凭据；
-`--server`、`--no-proxy` 只配置新启动的 Host／大厅，不覆盖已经运行的 Host。
-大厅附着成功时不再创建第二个 DeviceService；没有 Host 时仍保留大厅自建宿主的便捷启动模式。
+`--server`、`--no-proxy` 只配置新启动的 Host，不覆盖已经运行的 Host。
+大厅只连接已运行的 Host。当前需要手动启动 Host，没有自动启动或系统服务。
 Host 未运行时明确报错，不自动启动临时账号服务或生成身份。
 `identity` 仍可独立离线初始化身份。Viewer 窗口仍由用户桌面侧创建：Windows 使用大厅进程内 Viewer，
 其它平台保留用户侧子进程；本次不将窗口启动迁入 Host。
@@ -72,7 +72,7 @@ adrt --data-dir /absolute/path/aidesk-data identity
 若旧版本曾通过 `--key` 使用外部密钥，可将 `--data-dir` 指向原 `device.key` 所在目录以沿用身份（文件名需为 device.key）；
 程序不会自动搜索、导入或修改其他 rc 实例的密钥。
 
-单独初始化身份不会访问服务器。启动 host 或 lobby 后，无需账号登录，宿主会凭本机密钥自动注册设备、获取稳定的 10 位设备码并发送设备心跳；主动登录时自动尝试绑定本机。
+单独初始化身份不会访问服务器。启动 host 后，无需账号登录，宿主会凭本机密钥自动注册设备、获取稳定的 10 位设备码并发送设备心跳；主动登录时自动尝试绑定本机。
 
 ## 前台通信节点
 
@@ -92,19 +92,52 @@ adrt --data-dir /absolute/path/aidesk-data host
 尚未接入操作系统后台服务。默认构建的 host 为 headless；
 被控端需要执行桌面操作时，使用下面的 `desktop` 构建。
 
+## 按数据目录启动和停止 Host 与大厅
+
+先在仓库根目录执行 `cargo build -p aidesk-runtime --features desktop --locked`。脚本使用 `target/debug` 下的桌面版本。启动时先用 `host-status` 验证本地 IPC，已有 Host 则直接复用，否则先启动 Host，等它就绪后再启动大厅。账号服务离线不影响此检查。
+
+macOS 和 Linux 使用 [Bash 脚本](../../scripts/runtime.sh)，目录也可以直接作为第一个参数。
+
+```bash
+./scripts/runtime.sh --data-dir "$HOME/.aidesk-test"
+# 在另一个终端停止这一组进程
+./scripts/runtime.sh stop "$HOME/.aidesk-test"
+```
+
+Windows 使用 [PowerShell 脚本](../../scripts/runtime.ps1)。
+
+```powershell
+.\scripts\runtime.ps1 -DataDir "$HOME\.aidesk-test"
+.\scripts\runtime.ps1 -DataDir "$HOME\.aidesk-test" -Stop
+```
+
+脚本沿用仓库 `adrt` 的直连配置，默认账号服务为 `http://47.122.109.66:8080`（明文 HTTP）。启动新 Host 前可用环境变量 `AIDESK_SERVER_URL` 指定其他地址。已运行的 Host 保持原配置。
+
+停止脚本会先请求退出由新版脚本启动的同目录大厅，再通过已认证的本机 IPC 停止该目录的 Host，包括启动时复用的 Host。停止会断开相关会话，保留密钥和配置。若大厅由旧脚本或其他命令启动，请从托盘退出。仅关闭大厅不会停止 Host。
+
+也可以单独管理 Host，无需运行大厅或登录账号。
+
+```bash
+adrt --data-dir "$HOME/.aidesk-test" host-status
+adrt --data-dir "$HOME/.aidesk-test" host-stop
+```
+
+`host-stop` 等待 IPC 清理和节点锁释放，已停止时可重复执行。旧版 Host 不支持此命令，请在原终端按 Ctrl+C 停止并更新。脚本不安装系统服务，也不配置开机自启。
+
 ## 原生大厅
 
 ```bash
 cargo build -p aidesk-runtime --features desktop --locked
+# 终端一，保持运行
+adrt host
+# 终端二，使用同一数据目录
 adrt lobby
-# 多个独立身份使用不同目录
-adrt --data-dir ~/.aidesk-test-host lobby
 ```
 
 大厅使用 DeviceService 的持久化身份、rc 本地连接状态、连接码和中继配置。
 账号设备目录通过 Runtime IPC 的 `device.directory` 统一入口，调用宿主的
 `DeviceService.list_devices()`，在同一请求内返回账号资料和设备列表。
-附着已有 host 时使用该 host 配置的账号服务器，复用其系统凭据存储中的登录会话。每 15 秒自动刷新，也可在设备页手动刷新。
+大厅使用 host 配置的账号服务器，复用其系统凭据存储中的登录会话。每 15 秒自动刷新，也可在设备页手动刷新。
 未登录、会话失效或网络异常时会显示提示，本地节点及本地 rc 设备列表仍可使用。
 在另一个终端执行 `adrt login`／`adrt logout` 后，下次刷新会重新读取共享会话。
 
@@ -123,17 +156,9 @@ Runtime 将已验证的同账号成员同步到 RcService 的内存识别集合�
 当前大厅不提供账号登录表单；如需绑定和管理账号设备，可在宿主启动后通过 CLI 登录。
 设备心跳由拥有节点的 Runtime 自动管理，附着已有 host 的大厅不会重复启动心跳。
 
-同一数据目录只运行一个大厅和一个 Node：已有 ADRT host 时，大厅通过身份校验、
-随机凭据认证及协议版本检查后附着；没有 host 时由大厅通过 Runtime 启动 RcService，并提供相同的
-`node-ipc.json`，供其他终端的 `exec`、`shell`、`cp`、`desktop` 和 `view` 使用。
-IPC 的监听、认证、发现文件和客户端由 Runtime 管理；RcService 只提供节点生命周期及请求入口。
-`host` 与大厅自建节点使用同一 Runtime 托管逻辑，协议和命令行为保持一致。
-这些账号设备命令仍需按原规则登录账号。附着的 host 也应使用当前版本；旧版 host
-不支持大厅 IPC 时，需要先停止并用新版本重启。
-
-重复运行 `adrt lobby` 会唤醒同一目录的已有窗口。关闭窗口隐藏到托盘，节点保持运行；
-在托盘选择退出或收到退出信号时，仅停止大厅自己启动的节点，不停止附着的 host。
-本期不在 host 意外退出后自动接管节点，可修复或重启 host 后重试，或重新打开大厅。
+如果指定 `--data-dir`，两个终端使用相同的目录。大厅校验本机身份、IPC 凭据和协议版本，
+不会创建或停止节点。Host 未运行时，大厅会提示先运行 `adrt host`。Host 重启后请重新打开大厅。
+重复运行 `adrt lobby` 会唤醒已有窗口。关闭窗口隐藏到托盘，退出大厅后 Host 继续运行。
 不同目录的大厅互相独立，不共用设备身份。
 
 大厅的远程桌面复用 rc 查看器，并通过 ADRT 内部入口继承本机身份和 IPC；
@@ -350,7 +375,7 @@ adrt unbind-device 0123456789
 
 ## 心跳与在线状态
 
-`host`（包括大厅自建的 host）启动后立即用本机设备密钥获取设备码并发送心跳，
+`host`启动后立即用本机设备密钥获取设备码并发送心跳，
 成功后每 30 秒续期，不要求账号登录或系统凭据存储可用。默认名称按平台使用 Mac、Windows PC 或 Linux PC。
 登录状态和账号成员关系另行检查；退出登录、会话过期或解绑均不影响设备码和设备心跳。
 Host 独立刷新账号成员关系。恢复会话、重启和心跳均不会重新绑定已解绑设备。

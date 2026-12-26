@@ -1,65 +1,80 @@
-use anyhow::Result;
-
-#[cfg(feature = "desktop")]
+//! Desktop UI attached to a separately started Host.
 mod directory;
-#[cfg(feature = "desktop")]
-mod node;
 
-/// The lobby's native event loop owns the main thread, outside Tokio.
-pub(crate) fn run(cli: crate::Cli) -> Result<()> {
-    #[cfg(not(feature = "desktop"))]
-    {
-        let _ = cli;
-        anyhow::bail!(
-            "lobby requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
-        );
-    }
-    #[cfg(feature = "desktop")]
-    {
-        use std::sync::Arc;
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?,
-        );
-        let lobby = prepare(cli, runtime.clone())?;
-        let directory = directory::Directory::start(&runtime, lobby.identity().clone());
-        let state = directory.state.clone();
-        let refresh = directory.refresh.clone();
-        lobby
-            .with_directory(
-                Arc::new(move || state.read().unwrap().clone()),
-                Arc::new(move || refresh.notify_one()),
-            )
-            .run()
+use crate::RuntimeClient;
+use aidesk_rc::embedded::{self, LobbyOptions};
+use anyhow::Result;
+use std::sync::Arc;
+
+fn options(client: RuntimeClient, directory: &directory::Directory) -> LobbyOptions {
+    let state = directory.state.clone();
+    let refresh = directory.refresh.clone();
+    let connected = refresh.clone();
+    LobbyOptions {
+        key: client.identity().key_path.clone(),
+        connect: Arc::new(move || {
+            connected.notify_one();
+            Ok(client.node_request())
+        }),
+        // The embedded lobby requires a shutdown hook. Only the host owns the node.
+        shutdown: Arc::new(|| {}),
+        directory: Some(Arc::new(move || state.read().unwrap().clone())),
+        refresh_directory: Some(Arc::new(move || refresh.notify_one())),
     }
 }
 
-#[cfg(feature = "desktop")]
-fn prepare(
-    cli: crate::Cli,
-    runtime: std::sync::Arc<tokio::runtime::Runtime>,
-) -> Result<node::Lobby> {
-    use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
-    use std::sync::Arc;
-    if let Ok(host) = runtime.block_on(crate::runtime_client::RuntimeClient::connect(
-        cli.data_dir.as_deref(),
-    )) {
-        return Ok(node::Lobby::attached(runtime, host.identity().clone()));
-    }
-    // Preserve the existing convenient local bootstrap when there is no Host.
-    // No account service is constructed on the normal attach path.
-    let mut config = ClientConfig::new(cli.server);
-    config.use_proxy_env = !cli.no_proxy;
-    let client = AuthClient::new(config)?;
-    let service = runtime.block_on(async {
-        match cli.data_dir {
-            Some(dir) => {
-                DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), dir).await
-            }
-            None => DeviceService::new(client, Arc::new(KeyringSessionStore)).await,
+/// The native event loop runs on the main thread, outside Tokio.
+pub fn run(runtime: &tokio::runtime::Runtime, client: RuntimeClient) -> Result<()> {
+    let directory = directory::Directory::start(runtime, client.clone());
+    embedded::lobby(options(client, &directory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Host;
+    use aidesk_device::{AuthClient, ClientConfig, DeviceService, MemorySessionStore};
+    use std::fs;
+
+    #[test]
+    fn closing_lobby_leaves_the_host_and_heartbeat_running() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("settings.txt"),
+            "public_relays=0\nlan_visible=0\n",
+        )?;
+        let mut config = ClientConfig::new("http://127.0.0.1:9");
+        config.use_proxy_env = false;
+        let service = runtime.block_on(DeviceService::with_data_dir(
+            AuthClient::new(config)?,
+            Arc::new(MemorySessionStore::default()),
+            dir.path(),
+        ))?;
+        let host = runtime.block_on(Host::start(service, &[]))?;
+        let descriptor = dir.path().join("node-ipc.json");
+        let before = fs::read(&descriptor)?;
+        {
+            let client = runtime.block_on(RuntimeClient::connect(Some(dir.path())))?;
+            let directory = directory::Directory::start(&runtime, client.clone());
+            let lobby = options(client, &directory);
+            let request = (lobby.connect)()?;
+            embedded::check_node(&request)?;
+            assert!(request("peek")?.contains(&host.endpoint_id()));
+            (lobby.shutdown)();
+            (lobby.shutdown)();
         }
-    })?;
-    let devices = Arc::new(crate::device_api::DeviceApi::new(service));
-    Ok(node::Lobby::new(runtime, devices))
+        assert_eq!(before, fs::read(&descriptor)?);
+        let client = runtime.block_on(RuntimeClient::connect(Some(dir.path())))?;
+        assert_ne!(
+            runtime.block_on(client.heartbeat_status())?.state,
+            "stopped"
+        );
+        runtime.block_on(host.stop());
+        assert!(!descriptor.exists());
+        Ok(())
+    }
 }

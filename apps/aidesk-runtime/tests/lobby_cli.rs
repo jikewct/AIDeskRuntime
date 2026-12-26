@@ -26,3 +26,29 @@ fn headless_lobby_explains_build_requirement_without_initializing_identity() -> 
     ensure!(!dir.path().join("device.key").exists());
     Ok(())
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn lobby_requires_a_running_host_and_never_repairs_stale_descriptors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("missing");
+    let launch = || {
+        Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("lobby")
+            .output()
+    };
+    let output = launch()?;
+    ensure!(
+        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("adrt host")
+    );
+    ensure!(!data.exists());
+    std::fs::create_dir(&data)?;
+    let descriptor = data.join("node-ipc.json");
+    std::fs::write(&descriptor, "stale")?;
+    ensure!(!launch()?.status.success());
+    ensure!(std::fs::read(&descriptor)? == b"stale");
+    ensure!(!data.join("device.key").exists());
+    Ok(())
+}

@@ -1,10 +1,10 @@
 # Runtime 本地 IPC
 
-`adrt host` 和大厅自建节点均提供本接口。账号、设备请求由 Runtime 的
+手动运行 `adrt host` 后提供本接口。账号、设备请求由 Runtime 的
 DeviceService 处理，远控请求仍交给 RcService；rc 不依赖这套账号协议。
 
 账号设备 CLI 和远控设备码解析也使用此接口，不再自行访问账号 HTTP 服务。
-业务命令必须连接同一数据目录下已运行的 host／大厅；`--server`、`--no-proxy`
+大厅和业务命令必须连接同一数据目录下已运行的 host；`--server`、`--no-proxy`
 只在启动宿主时生效，业务命令使用 `runtime.info` 返回的宿主配置。
 客户端发现宿主不会读取私钥内容或创建新身份；身份初始化仍由 `identity` 和宿主启动负责。
 桌面窗口仍在用户桌面侧创建，此接口不要求 Host 启动 Viewer 进程。
@@ -50,6 +50,7 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | 方法 | params | result |
 | --- | --- | --- |
 | `runtime.info` | `{}` | API 版本、Runtime 版本、账号服务 origin、endpoint ID、支持的方法列表 |
+| `runtime.stop` | `{}` | `null`，通知当前 Host 正常关闭，已受理的写入继续完成。仅在明确要求停止时调用 |
 | `device.identity` | `{}` | 本机 `endpoint_id`、`key_path`，不含私钥 |
 | `auth.register` | `username`, `password` | 用户资料；注册后不会自动登录 |
 | `auth.login` | `username`, `password` | 返回 `user`、`device_bound` 和可空的 `binding_error`，已有会话时要求先退出 |
@@ -84,9 +85,9 @@ Host 每 30 秒独立刷新账号成员关系，恢复会话和心跳不会触�
 
 ## 会话、并发与错误
 
-账号地址和代理设置取启动 host／大厅时的 `--server`、`--no-proxy` 配置。
+账号地址和代理设置取启动 host 时的 `--server`、`--no-proxy` 配置。
 每个请求不接受自定义服务地址；先调用 `runtime.info` 核对连接到的 Runtime 配置。
-大厅附着到已有 host 时，IPC 的账号地址以 host 为准。
+退出大厅不会停止 Host。Host 重启后请重新打开大厅。
 
 会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号操作
 检查共享凭据和过期时间。凭据变更、`auth.restore` 和 `auth.me` 会调用服务端验证，账号 API 返回 401 时清除会话。IPC 不返回 access token。

@@ -1,7 +1,8 @@
 //! Business clients attach to the owning Host; they never create an account service.
 use crate::ipc;
-use aidesk_device::LocalDeviceInfo;
+use aidesk_device::{Device, LocalDeviceInfo, User};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -10,10 +11,41 @@ use std::{
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug)]
-pub(crate) struct RemoteError {
+#[derive(Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub api_version: u32,
+    pub runtime_version: String,
+    pub endpoint_id: String,
+    pub server_origin: String,
+    pub methods: Vec<String>,
+    pub heartbeat: crate::HeartbeatStatus,
+}
+
+#[derive(Deserialize)]
+pub struct AccountDirectory {
+    pub user: User,
+    pub devices: Vec<Device>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Login {
+    pub user: User,
+    pub device_bound: bool,
+    pub binding_error: Option<RemoteError>,
+}
+
+#[derive(Deserialize)]
+pub struct RestoredSession {
+    pub authenticated: bool,
+    pub user: Option<User>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RemoteError {
     pub code: String,
-    message: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
 }
 
 impl std::fmt::Display for RemoteError {
@@ -25,14 +57,14 @@ impl std::fmt::Display for RemoteError {
 impl std::error::Error for RemoteError {}
 
 #[derive(Clone)]
-pub(crate) struct RuntimeClient {
+pub struct RuntimeClient {
     ipc: ipc::Client,
     identity: LocalDeviceInfo,
     origin: String,
 }
 
 impl RuntimeClient {
-    pub(crate) async fn connect(data_dir: Option<&Path>) -> Result<Self> {
+    pub async fn connect(data_dir: Option<&Path>) -> Result<Self> {
         let dir = match data_dir {
             Some(dir) => dir.to_owned(),
             None => aidesk_device::default_data_dir()?,
@@ -41,12 +73,12 @@ impl RuntimeClient {
     }
 
     /// Used by desktop-side internal commands as well as normal CLI discovery.
-    pub(crate) fn from_key(key: PathBuf) -> Result<Self> {
+    pub fn from_key(key: PathBuf) -> Result<Self> {
         let key = std::path::absolute(key)?;
         let ipc = ipc::Client::discover(&key)?;
-        let info = call(&ipc, "runtime.info", json!({}))?;
+        let info: RuntimeInfo = serde_json::from_value(call(&ipc, "runtime.info", json!({}))?)?;
         ensure!(
-            info["endpoint_id"].as_str() == Some(ipc.endpoint_id()),
+            info.endpoint_id == ipc.endpoint_id(),
             "Runtime identity mismatch"
         );
         let identity: LocalDeviceInfo =
@@ -60,10 +92,7 @@ impl RuntimeClient {
             std::fs::canonicalize(&identity.key_path)? == std::fs::canonicalize(&key)?,
             "Runtime data directory mismatch"
         );
-        let origin = info["server_origin"]
-            .as_str()
-            .context("missing Runtime account server")?
-            .to_owned();
+        let origin = info.server_origin;
         Ok(Self {
             ipc,
             identity,
@@ -71,23 +100,108 @@ impl RuntimeClient {
         })
     }
 
-    pub(crate) fn identity(&self) -> &LocalDeviceInfo {
+    pub fn identity(&self) -> &LocalDeviceInfo {
         &self.identity
     }
 
-    pub(crate) fn server_origin(&self) -> &str {
+    pub fn server_origin(&self) -> &str {
         &self.origin
     }
 
-    pub(crate) fn transport(&self) -> ipc::Client {
-        self.ipc.clone()
+    pub(crate) fn node_request(&self) -> aidesk_rc::embedded::NodeRequest {
+        let ipc = self.ipc.clone();
+        std::sync::Arc::new(move |request| ipc.request(request))
     }
 
-    pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    /// Ask the Host owner to shut down. The acknowledgement precedes cleanup.
+    pub async fn request_stop(&self) -> Result<()> {
+        self.request("runtime.stop", json!({})).await
+    }
+
+    pub async fn info(&self) -> Result<RuntimeInfo> {
+        self.request("runtime.info", json!({})).await
+    }
+
+    pub async fn register(&self, username: &str, password: &str) -> Result<User> {
+        self.request(
+            "auth.register",
+            json!({ "username": username, "password": password }),
+        )
+        .await
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> Result<Login> {
+        self.request(
+            "auth.login",
+            json!({ "username": username, "password": password }),
+        )
+        .await
+    }
+
+    pub async fn restore(&self) -> Result<RestoredSession> {
+        self.request("auth.restore", json!({})).await
+    }
+
+    pub async fn me(&self) -> Result<User> {
+        self.request("auth.me", json!({})).await
+    }
+
+    pub async fn logout(&self) -> Result<()> {
+        self.request("auth.logout", json!({})).await
+    }
+
+    pub async fn get_device_code(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Code {
+            device_code: String,
+        }
+        Ok(self
+            .request::<Code>("device.code", json!({}))
+            .await?
+            .device_code)
+    }
+
+    pub async fn bind_device(&self) -> Result<Device> {
+        self.request("device.bind", json!({})).await
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<Device>> {
+        self.request("device.list", json!({})).await
+    }
+
+    pub async fn directory(&self) -> Result<AccountDirectory> {
+        self.request("device.directory", json!({})).await
+    }
+
+    pub async fn device(&self, code: &str) -> Result<Device> {
+        self.request("device.get", json!({"device_code": code}))
+            .await
+    }
+
+    pub async fn rename_device(&self, code: &str, name: &str) -> Result<Device> {
+        self.request("device.rename", json!({"device_code": code, "name": name}))
+            .await
+    }
+
+    pub async fn unbind_device(&self, code: &str) -> Result<()> {
+        self.request("device.unbind", json!({"device_code": code}))
+            .await
+    }
+
+    pub async fn heartbeat(&self) -> Result<Device> {
+        self.request("device.heartbeat", json!({})).await
+    }
+
+    pub async fn heartbeat_status(&self) -> Result<crate::HeartbeatStatus> {
+        self.request("device.heartbeat.status", json!({})).await
+    }
+
+    async fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
         let ipc = self.ipc.clone();
         let method = method.to_owned();
         // Transport failures are never automatically retried: a write may have committed.
-        tokio::task::spawn_blocking(move || call(&ipc, &method, params)).await?
+        let value = tokio::task::spawn_blocking(move || call(&ipc, &method, params)).await??;
+        Ok(serde_json::from_value(value)?)
     }
 }
 
@@ -107,17 +221,7 @@ fn call(ipc: &ipc::Client, method: &str, params: Value) -> Result<Value> {
     );
     match (response.get("result"), response.get("error")) {
         (Some(result), None) => Ok(result.clone()),
-        (None, Some(error)) => Err(RemoteError {
-            code: error["code"]
-                .as_str()
-                .context("invalid Runtime error code")?
-                .to_owned(),
-            message: error["message"]
-                .as_str()
-                .context("invalid Runtime error message")?
-                .to_owned(),
-        }
-        .into()),
+        (None, Some(error)) => Err(serde_json::from_value::<RemoteError>(error.clone())?.into()),
         _ => anyhow::bail!("invalid Runtime API response envelope"),
     }
 }

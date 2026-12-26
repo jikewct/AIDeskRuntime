@@ -1,7 +1,7 @@
 use super::*;
 use crate::ipc;
 use aidesk_device::{AuthClient, ClientConfig, MemorySessionStore, SessionStore};
-use anyhow::ensure;
+use anyhow::{Result, ensure};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -283,59 +283,31 @@ impl Drop for Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_business_and_target_resolution_use_host_account_and_configuration() -> Result<()> {
-    use clap::Parser;
+async fn typed_client_uses_host_account_and_configuration() -> Result<()> {
     let f = Fixture::new().await?;
-    let client = crate::runtime_client::RuntimeClient::connect(Some(f.dir.path())).await?;
+    let client = crate::RuntimeClient::connect(Some(f.dir.path())).await?;
     ensure!(client.server_origin() == f.api.origin);
     ensure!(client.identity() == f.api.identity());
-    client
-        .request(
-            "auth.login",
-            json!({"username":"alice","password":PASSWORD}),
-        )
-        .await?;
-
-    // This origin is deliberately invalid: no business client may construct an
-    // AuthClient from it, or read a separate origin's credential store.
-    let cli = |args: &[&str]| -> Result<crate::Cli> {
-        let mut command = vec![
-            "adrt",
-            "--server",
-            "invalid-account-origin",
-            "--no-proxy",
-            "--data-dir",
-        ];
-        let data_dir = f.dir.path().to_str().unwrap();
-        command.push(data_dir);
-        command.extend_from_slice(args);
-        Ok(crate::Cli::try_parse_from(command)?)
-    };
-    crate::run(cli(&["me"])?).await?;
-    crate::run(cli(&["devices"])?).await?;
-    crate::run(cli(&["rename-device", CODE, "--name", "Renamed"])?).await?;
-    ensure!(f.mock.writes.load(Ordering::SeqCst) == 3);
-    let prepared = crate::terminal::prepare(&cli(&["exec", CODE, "hostname"])?).await?;
-    drop(prepared);
-    let error = client
-        .request("device.get", json!({"device_code":"9999999999"}))
-        .await
-        .unwrap_err();
-    ensure!(
-        error
-            .downcast_ref::<crate::runtime_client::RemoteError>()
-            .unwrap()
-            .code
-            == "forbidden"
-    );
-
-    crate::run(cli(&["logout"])?).await?;
+    ensure!(client.info().await?.methods.len() == METHODS.len());
+    ensure!(!client.restore().await?.authenticated);
+    ensure!(client.register("alice", PASSWORD).await?.username == "alice");
+    ensure!(client.get_device_code().await? == CODE);
+    ensure!(client.login("alice", PASSWORD).await?.device_bound);
+    ensure!(client.me().await?.username == "alice");
+    ensure!(client.bind_device().await?.device_code == CODE);
+    ensure!(client.list_devices().await?.len() == 2);
+    ensure!(client.directory().await?.devices.len() == 2);
+    ensure!(client.rename_device(CODE, "Renamed").await?.name == "Renamed");
+    ensure!(client.device(CODE).await?.endpoint_id == f.mock.endpoint);
+    ensure!(client.heartbeat().await?.online);
+    ensure!(client.heartbeat_status().await?.device_code.as_deref() == Some(CODE));
+    let error = client.device("9999999999").await.unwrap_err();
+    let remote = error.downcast_ref::<crate::RemoteError>().unwrap();
+    ensure!(remote.code == "forbidden" && remote.status == Some(403));
+    client.unbind_device(CODE).await?;
+    client.logout().await?;
     ensure!(f.store.load(&f.api.origin)?.is_none());
-    ensure!(
-        crate::terminal::prepare(&cli(&["shell", CODE])?)
-            .await
-            .is_err()
-    );
+    ensure!(client.device(CODE).await.is_err());
     f.ipc.stop().await;
     Ok(())
 }

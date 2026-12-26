@@ -11,19 +11,19 @@ const PERIOD: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Serialize)]
-pub(crate) struct Status {
-    pub state: &'static str,
+#[derive(Clone, Serialize, serde::Deserialize)]
+pub struct Status {
+    pub state: String,
     pub device_code: Option<String>,
     /// Unix seconds of the last successful automatic heartbeat, not an online flag.
     pub last_success_at: Option<u64>,
-    pub error: Option<&'static str>,
+    pub error: Option<String>,
 }
 
 impl Default for Status {
     fn default() -> Self {
         Self {
-            state: "stopped",
+            state: "stopped".into(),
             device_code: None,
             last_success_at: None,
             error: None,
@@ -44,7 +44,7 @@ impl Heartbeat {
         retry: Duration,
     ) -> Self {
         devices.set_heartbeat_status(Status {
-            state: "starting",
+            state: "starting".into(),
             ..Default::default()
         });
         let (stop, mut stopped) = watch::channel(false);
@@ -60,7 +60,7 @@ impl Heartbeat {
                 };
                 let delay = match result {
                     Ok(device) => {
-                        status.state = "online";
+                        status.state = "online".into();
                         status.device_code = Some(device.device_code);
                         status.last_success_at = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -70,20 +70,20 @@ impl Heartbeat {
                         period
                     }
                     Err(error) => {
-                        status.error = Some(error.code);
+                        status.error = Some(error.code.into());
                         match error.code {
                             "busy" => {
-                                status.state = "busy";
+                                status.state = "busy".into();
                                 retry
                             }
                             "network_error" | "rate_limited" | "server_error" => {
-                                status.state = "retrying";
+                                status.state = "retrying".into();
                                 let delay = backoff;
                                 backoff = (backoff * 2).min(MAX_RETRY);
                                 delay
                             }
                             _ => {
-                                status.state = "error";
+                                status.state = "error".into();
                                 backoff = retry;
                                 period
                             }
@@ -100,7 +100,7 @@ impl Heartbeat {
                 }
             }
             let mut status = devices.heartbeat_status();
-            status.state = "stopped";
+            status.state = "stopped".into();
             status.device_code = None;
             devices.set_heartbeat_status(status);
         });

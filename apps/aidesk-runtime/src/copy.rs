@@ -1,5 +1,5 @@
-use crate::command::CommandClient;
 use aidesk_rc::CopyOptions;
+use aidesk_runtime::RuntimeClient;
 use anyhow::{Result, bail};
 use clap::Args;
 
@@ -18,7 +18,7 @@ pub(crate) struct CopyArgs {
 }
 
 impl CopyArgs {
-    fn remote(&self) -> Result<(&str, &str, bool)> {
+    pub(crate) fn remote(&self) -> Result<(&str, &str, bool)> {
         fn remote_side(path: &str) -> Option<(&str, &str)> {
             path.split_once(':')
                 .filter(|(device, _)| device.chars().count() > 1)
@@ -33,13 +33,7 @@ impl CopyArgs {
         }
     }
 
-    pub(crate) fn device_code(&self) -> Result<&str> {
-        Ok(self.remote()?.0)
-    }
-
-    pub(crate) fn run(self, client: CommandClient, endpoint_id: &str) -> Result<i32> {
-        let (_, path, upload) = self.remote()?;
-        let remote = format!("{endpoint_id}:{path}");
+    pub(crate) fn run(self, client: RuntimeClient, remote: String, upload: bool) -> Result<i32> {
         let options = CopyOptions {
             excludes: self.exclude,
             max_bytes: self.max_size.saturating_mul(1024 * 1024),

@@ -4,7 +4,7 @@ use aidesk_rc::{NodeIdentity, RcService};
 use anyhow::Result;
 use std::sync::Arc;
 
-pub(crate) struct Host {
+pub struct Host {
     rc: RcService,
     devices: Arc<DeviceApi>,
     ipc: crate::ipc::Server,
@@ -13,15 +13,8 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    #[cfg(any(test, feature = "desktop"))]
-    pub(crate) async fn start(devices: Arc<DeviceApi>) -> Result<Self> {
-        Self::start_with_allowed(devices, &[]).await
-    }
-
-    pub(crate) async fn start_with_allowed(
-        devices: Arc<DeviceApi>,
-        allowed: &[String],
-    ) -> Result<Self> {
+    pub async fn start(service: aidesk_device::DeviceService, allowed: &[String]) -> Result<Self> {
+        let devices = Arc::new(DeviceApi::new(service));
         // Acquire the node identity lock before publishing the descriptor, so a
         // duplicate launch cannot overwrite another host's live IPC endpoint.
         let identity = devices.identity();
@@ -30,6 +23,7 @@ impl Host {
             endpoint_id: identity.endpoint_id.clone(),
         };
         let rc = RcService::start_with_allowed(&node_identity, allowed).await?;
+        devices.set_peer_sync(Some(rc.account_peer_sync()));
         let ipc = match crate::ipc::Server::start(
             rc.request_handler(),
             &identity.key_path,
@@ -44,7 +38,6 @@ impl Host {
                 return Err(error.context("start AIDesk local IPC"));
             }
         };
-        devices.set_peer_sync(Some(rc.account_peer_sync()));
         let heartbeat = crate::heartbeat::Heartbeat::start(devices.clone());
         let peers = devices.clone();
         let peer_refresh = tokio::spawn(async move {
@@ -62,32 +55,22 @@ impl Host {
         })
     }
 
-    pub(crate) fn endpoint_id(&self) -> String {
+    pub fn endpoint_id(&self) -> String {
         self.rc.endpoint_id()
     }
 
-    #[cfg(all(test, feature = "desktop"))]
-    pub(crate) fn is_closed(&self) -> bool {
-        self.rc.is_closed()
+    /// Wait for an authenticated local shutdown request.
+    pub async fn stop_requested(&self) {
+        self.devices.stop_requested.notified().await;
     }
 
-    pub(crate) async fn stop(&self) {
+    pub async fn stop(self) {
         self.peer_refresh.abort();
-        self.heartbeat.stop().await;
+        tokio::join!(self.ipc.stop(), self.heartbeat.stop());
         self.devices.set_peer_sync(None);
-        self.ipc.stop().await;
         self.rc.stop().await;
     }
-
-    #[cfg(test)]
-    pub(crate) fn request(&self, line: &str) -> String {
-        (self.rc.request_handler())(line).expect("node request")
-    }
 }
-
-#[cfg(test)]
-#[path = "host_tests.rs"]
-mod tests;
 
 impl Drop for Host {
     fn drop(&mut self) {

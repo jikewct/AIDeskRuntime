@@ -1,8 +1,6 @@
-use aidesk_device::{Device, LocalDeviceInfo, User};
+use crate::{RemoteError, RuntimeClient};
 use aidesk_rc::{LobbyDevice, LobbyDirectory};
 use anyhow::Result;
-use serde::Deserialize;
-use serde_json::json;
 use std::sync::{Arc, RwLock};
 use tokio::{
     sync::Notify,
@@ -17,7 +15,7 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    pub fn start(runtime: &tokio::runtime::Runtime, identity: LocalDeviceInfo) -> Self {
+    pub fn start(runtime: &tokio::runtime::Runtime, client: RuntimeClient) -> Self {
         let state = Arc::new(RwLock::new(LobbyDirectory {
             message: "正在读取账号设备…".into(),
             refreshing: true,
@@ -34,7 +32,7 @@ impl Directory {
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! { _ = interval.tick() => {}, _ = wake.notified() => {} }
-                update(&snapshot, identity.clone()).await;
+                update(&snapshot, &client).await;
             }
         });
         Self {
@@ -51,34 +49,22 @@ impl Drop for Directory {
     }
 }
 
-#[derive(Deserialize)]
-struct AccountDirectory {
-    user: User,
-    devices: Vec<Device>,
-}
-
-async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
-    // Use the actual host's account service, including when attaching to a host
-    // configured with a different account-server origin than the lobby CLI.
-    let endpoint_id = identity.endpoint_id.clone();
-    let client = tokio::task::spawn_blocking(move || {
-        crate::runtime_client::RuntimeClient::from_key(identity.key_path)
-    })
-    .await??;
-    let result = client.request("device.directory", json!({})).await;
-    let info = client.request("runtime.info", json!({})).await?;
-    let local_code = info["heartbeat"]["device_code"].as_str().map(str::to_owned);
+async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
+    let endpoint_id = &client.identity().endpoint_id;
+    let result = client.directory().await;
+    let heartbeat = client.heartbeat_status().await?;
+    let local_code = heartbeat.device_code;
     let local_status = local_code
         .as_ref()
         .map(|code| format!("本机设备号 {code}"))
-        .unwrap_or_else(|| match info["heartbeat"]["state"].as_str() {
-            Some("retrying" | "error") => "暂时无法获取本机设备号，正在重试连接服务器".into(),
+        .unwrap_or_else(|| match heartbeat.state.as_str() {
+            "retrying" | "error" => "暂时无法获取本机设备号，正在重试连接服务器".into(),
             _ => "正在获取本机设备号…".into(),
         });
-    let directory: AccountDirectory = match result {
-        Ok(value) => serde_json::from_value(value)?,
+    let directory = match result {
+        Ok(value) => value,
         Err(error) => {
-            let Some(remote) = error.downcast_ref::<crate::runtime_client::RemoteError>() else {
+            let Some(remote) = error.downcast_ref::<RemoteError>() else {
                 return Err(error);
             };
             return Ok(LobbyDirectory {
@@ -103,7 +89,7 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
             directory
                 .devices
                 .iter()
-                .find(|device| device.endpoint_id == endpoint_id)
+                .find(|device| &device.endpoint_id == endpoint_id)
                 .map(|device| device.device_code.clone())
         })
         .map(|code| format!("本机设备号 {code}"))
@@ -129,9 +115,9 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
     })
 }
 
-async fn update(state: &RwLock<LobbyDirectory>, identity: LocalDeviceInfo) {
+async fn update(state: &RwLock<LobbyDirectory>, client: &RuntimeClient) {
     state.write().unwrap().refreshing = true;
-    let directory = match tokio::time::timeout(Duration::from_secs(30), load(identity)).await {
+    let directory = match tokio::time::timeout(Duration::from_secs(30), load(client)).await {
         Ok(Ok(directory)) => directory,
         Ok(Err(_)) => LobbyDirectory {
             message: "无法读取 Runtime 账号设备，请检查 host 状态后重试".into(),
@@ -233,11 +219,12 @@ mod tests {
         .await?;
         let state = RwLock::new(LobbyDirectory::default());
         api.set_heartbeat_status(crate::heartbeat::Status {
-            state: "online",
+            state: "online".into(),
             device_code: Some("0000000001".into()),
             ..Default::default()
         });
-        update(&state, identity.clone()).await;
+        let host = RuntimeClient::connect(Some(dir.path())).await?;
+        update(&state, &host).await;
         assert_eq!(state.read().unwrap().devices.len(), 2);
         assert_eq!(state.read().unwrap().devices[0].device_code, "0000000001");
         assert!(state.read().unwrap().message.contains("alice"));
@@ -248,7 +235,7 @@ mod tests {
                 .message
                 .contains("本机设备号 0000000001")
         );
-        update(&state, identity.clone()).await;
+        update(&state, &host).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(state.read().unwrap().message.contains("adrt login"));
         assert!(
@@ -260,12 +247,12 @@ mod tests {
         );
         assert!(store.load(client.server_origin())?.is_none());
         // A missing shared session never queries the HTTP directory.
-        update(&state, identity.clone()).await;
+        update(&state, &host).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(!state.read().unwrap().refreshing);
         // Unavailable hosts also clear the previously displayed account.
         ipc.stop().await;
-        update(&state, identity).await;
+        update(&state, &host).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(state.read().unwrap().message.contains("host"));
         server.join().unwrap();
