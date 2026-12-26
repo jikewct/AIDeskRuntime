@@ -4,11 +4,9 @@ use aidesk_device::{DeviceIdentity, LocalDeviceInfo};
 use anyhow::{Context, Result, ensure};
 use remote_control::{Node, NodeOptions};
 
-mod ipc;
 #[cfg(feature = "desktop")]
-mod lobby;
-#[cfg(feature = "desktop")]
-pub use lobby::{Lobby, LobbyDevice, LobbyDirectory};
+pub use embedded::{LobbyDevice, LobbyDirectory};
+pub use remote_control::embedded;
 mod terminal;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use remote_control::embedded::privacy_cover;
@@ -16,14 +14,10 @@ pub use remote_control::embedded::privacy_cover;
 pub use remote_control::embedded::{audio_agent, host_process};
 #[cfg(feature = "desktop")]
 pub use terminal::EmbeddedView;
-pub use terminal::{CommandClient, CopyOptions, ExecOptions, GuiRequest, ShellKind, ShotOptions};
-
-#[cfg(test)]
-mod terminal_tests;
+pub use terminal::{CopyOptions, ExecOptions, GuiRequest, ShellKind, ShotOptions};
 
 pub struct RcService {
     node: Node,
-    ipc: ipc::Server,
 }
 
 impl RcService {
@@ -59,14 +53,13 @@ impl RcService {
             node.stop().await;
             anyhow::bail!("node identity does not match the local device identity");
         }
-        let ipc = match ipc::Server::start(node.clone(), &identity.key_path).await {
-            Ok(ipc) => ipc,
-            Err(error) => {
-                node.stop().await;
-                return Err(error.context("start AIDesk local IPC"));
-            }
-        };
-        Ok(Self { node, ipc })
+        Ok(Self { node })
+    }
+
+    /// Supplies node requests to the owning application's transport.
+    pub fn request_handler(&self) -> embedded::NodeRequest {
+        let node = self.node.clone();
+        std::sync::Arc::new(move |request| Ok(node.request(request)))
     }
 
     pub fn endpoint_id(&self) -> String {
@@ -78,7 +71,6 @@ impl RcService {
     }
 
     pub async fn stop(&self) {
-        self.ipc.stop();
         self.node.stop().await;
     }
 }

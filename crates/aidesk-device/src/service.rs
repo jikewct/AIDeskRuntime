@@ -82,6 +82,18 @@ impl DeviceService {
     pub fn current_user(&self) -> Option<&User> {
         self.session.as_ref().map(|s| &s.user)
     }
+
+    pub fn server_origin(&self) -> &str {
+        self.client.server_origin()
+    }
+
+    /// Re-read shared credentials after another CLI or UI has logged in/out.
+    /// Keep the prepared identity, but never retain an old account's snapshot.
+    pub async fn reload_session(&mut self) -> Result<bool, Error> {
+        self.session = None;
+        self.devices.clear();
+        self.restore_session().await
+    }
     /// In-memory snapshot from the last successful fetch or device operation.
     pub fn cached_devices(&self) -> &[Device] {
         &self.devices
@@ -250,6 +262,25 @@ impl DeviceService {
     pub async fn device(&mut self, code: &str) -> Result<Device, Error> {
         let result = self.client.device(&self.session()?, code).await;
         self.checked(result).await
+    }
+
+    /// Refresh shared credentials and membership before reporting this identity.
+    /// A missing binding is deliberately not recreated: explicit unbinds persist.
+    pub async fn heartbeat_local_device(&mut self) -> Result<Option<Device>, Error> {
+        if !self.reload_session().await? {
+            return Err(Error::NotAuthenticated);
+        }
+        let endpoint = self.prepare_local_identity().await?.endpoint_id;
+        let code = self
+            .refresh_devices()
+            .await?
+            .iter()
+            .find(|device| device.endpoint_id == endpoint)
+            .map(|device| device.device_code.clone());
+        match code {
+            Some(code) => self.heartbeat(&code).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     pub async fn heartbeat(&mut self, code: &str) -> Result<Device, Error> {

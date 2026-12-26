@@ -1,4 +1,4 @@
-use aidesk_rc::CommandClient;
+use crate::command::CommandClient;
 use anyhow::Result;
 use clap::Args;
 use std::{net::SocketAddr, path::PathBuf};

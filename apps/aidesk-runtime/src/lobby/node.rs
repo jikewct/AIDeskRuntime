@@ -1,8 +1,8 @@
-use crate::{RcService, ipc};
-use aidesk_device::LocalDeviceInfo;
+use crate::device_api::DeviceApi;
+use crate::{host::Host, ipc};
+use aidesk_rc::LobbyDirectory;
+use aidesk_rc::embedded::{self, LobbyOptions, NodeRequest};
 use anyhow::{Context, Result};
-use remote_control::embedded::{self, LobbyOptions, NodeRequest};
-pub use remote_control::embedded::{LobbyDevice, LobbyDirectory};
 use std::sync::{Arc, Mutex};
 
 /// Bridges the rc lobby to AIDesk's identity and authenticated local IPC.
@@ -10,17 +10,17 @@ use std::sync::{Arc, Mutex};
 /// raise the existing window, even if that window owns the node.
 pub struct Lobby {
     runtime: Arc<tokio::runtime::Runtime>,
-    identity: LocalDeviceInfo,
-    owned: Mutex<Option<RcService>>,
+    devices: Arc<DeviceApi>,
+    owned: Mutex<Option<Host>>,
     directory: Option<Arc<dyn Fn() -> LobbyDirectory + Send + Sync>>,
     refresh_directory: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Lobby {
-    pub fn new(runtime: Arc<tokio::runtime::Runtime>, identity: LocalDeviceInfo) -> Self {
+    pub fn new(runtime: Arc<tokio::runtime::Runtime>, devices: Arc<DeviceApi>) -> Self {
         Self {
             runtime,
-            identity,
+            devices,
             owned: Mutex::new(None),
             directory: None,
             refresh_directory: None,
@@ -38,7 +38,10 @@ impl Lobby {
     }
 
     fn client(&self) -> Result<NodeRequest> {
-        let client = ipc::Client::load(&self.identity.key_path, &self.identity.endpoint_id)?;
+        let client = ipc::Client::load(
+            &self.devices.identity().key_path,
+            &self.devices.identity().endpoint_id,
+        )?;
         let request: NodeRequest = Arc::new(move |line| client.request(line));
         embedded::check_node(&request)?;
         Ok(request)
@@ -48,13 +51,13 @@ impl Lobby {
         if let Ok(client) = self.client() {
             eprintln!(
                 "AIDesk lobby attached to host: {}",
-                self.identity.endpoint_id
+                self.devices.identity().endpoint_id
             );
             return Ok(client);
         }
         // Node's identity lock arbitrates races and prevents replacing a live
         // host's IPC descriptor. A stale descriptor alone is not a live node.
-        match self.runtime.block_on(RcService::start(&self.identity)) {
+        match self.runtime.block_on(Host::start(self.devices.clone())) {
             Ok(service) => *self.owned.lock().unwrap() = Some(service),
             Err(error) => {
                 return self
@@ -64,7 +67,10 @@ impl Lobby {
             }
         }
         let request = self.client()?;
-        eprintln!("AIDesk lobby host ready: {}", self.identity.endpoint_id);
+        eprintln!(
+            "AIDesk lobby host ready: {}",
+            self.devices.identity().endpoint_id
+        );
         Ok(request)
     }
 
@@ -76,15 +82,22 @@ impl Lobby {
 
     /// Call once on the process main thread, outside a Tokio runtime.
     pub fn run(self) -> Result<()> {
-        let key = self.identity.key_path.clone();
+        let key = self.devices.identity().key_path.clone();
         let directory = self.directory.clone();
         let refresh_directory = self.refresh_directory.clone();
         let owner = Arc::new(self);
         let connect = owner.clone();
         let shutdown = owner.clone();
+        let connected = refresh_directory.clone();
         let result = embedded::lobby(LobbyOptions {
             key,
-            connect: Arc::new(move || connect.connect()),
+            connect: Arc::new(move || {
+                let request = connect.connect()?;
+                if let Some(refresh) = &connected {
+                    refresh();
+                }
+                Ok(request)
+            }),
             shutdown: Arc::new(move || shutdown.stop()),
             directory,
             refresh_directory,
@@ -97,7 +110,9 @@ impl Lobby {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aidesk_device::{AuthClient, ClientConfig, DeviceService, MemorySessionStore};
+    use aidesk_device::{
+        AuthClient, ClientConfig, DeviceService, LocalDeviceInfo, MemorySessionStore,
+    };
     use std::fs;
 
     fn fixture() -> Result<(
@@ -132,15 +147,24 @@ mod tests {
         let key = fs::read(&identity.key_path)?;
         // A crashed process may have left an invalid IPC descriptor.
         fs::write(identity.key_path.with_file_name("node-ipc.json"), "stale")?;
-        let lobby = Lobby::new(runtime.clone(), identity.clone());
+        let lobby = Lobby::new(
+            runtime.clone(),
+            runtime.block_on(DeviceApi::for_test(&identity))?,
+        );
         let request = lobby.connect()?;
         let checks = (|| -> Result<()> {
             let snapshot = request(&format!("snapshot\t{}-0\tfile-text", std::process::id()))?;
             anyhow::ensure!(snapshot.contains(&identity.endpoint_id));
             anyhow::ensure!(request("set-name\tAIDesk Lobby Test")?.starts_with("ok\t"));
             anyhow::ensure!(request("peek")?.contains("AIDesk Lobby Test"));
-            crate::CommandClient::new(&identity)?;
-            anyhow::ensure!(runtime.block_on(RcService::start(&identity)).is_err());
+            crate::command::CommandClient::new(&identity)?;
+            anyhow::ensure!(
+                runtime
+                    .block_on(Host::start(
+                        runtime.block_on(DeviceApi::for_test(&identity))?
+                    ))
+                    .is_err()
+            );
             Ok(())
         })();
         lobby.stop();
@@ -148,7 +172,9 @@ mod tests {
         checks?;
         anyhow::ensure!(!identity.key_path.with_file_name("node-ipc.json").exists());
         anyhow::ensure!(fs::read(&identity.key_path)? == key);
-        let restarted = runtime.block_on(RcService::start(&identity))?;
+        let restarted = runtime.block_on(Host::start(
+            runtime.block_on(DeviceApi::for_test(&identity))?,
+        ))?;
         runtime.block_on(restarted.stop());
         Ok(())
     }
@@ -156,21 +182,29 @@ mod tests {
     #[test]
     fn lobby_attaches_to_existing_host_and_never_stops_it() -> Result<()> {
         let (_dir, runtime, identity) = fixture()?;
-        let host = runtime.block_on(RcService::start(&identity))?;
+        let host_devices = runtime.block_on(DeviceApi::for_test(&identity))?;
+        let host = runtime.block_on(Host::start(host_devices.clone()))?;
         let descriptor = identity.key_path.with_file_name("node-ipc.json");
         let before = fs::read(&descriptor)?;
-        let lobby = Lobby::new(runtime.clone(), identity.clone());
+        let lobby = Lobby::new(
+            runtime.clone(),
+            runtime.block_on(DeviceApi::for_test(&identity))?,
+        );
         let checks = (|| -> Result<()> {
             let request = lobby.connect()?;
             anyhow::ensure!(lobby.owned.lock().unwrap().is_none());
+            anyhow::ensure!(lobby.devices.heartbeat_status().state == "stopped");
+            anyhow::ensure!(host_devices.heartbeat_status().state != "stopped");
             anyhow::ensure!(request("peek")?.contains(&identity.endpoint_id));
             lobby.stop();
             anyhow::ensure!(!host.is_closed());
+            anyhow::ensure!(host_devices.heartbeat_status().state != "stopped");
             anyhow::ensure!(fs::read(&descriptor)? == before);
             anyhow::ensure!(request("peek")?.starts_with("ok\t"));
             Ok(())
         })();
         runtime.block_on(host.stop());
+        anyhow::ensure!(host_devices.heartbeat_status().state == "stopped");
         checks
     }
 }

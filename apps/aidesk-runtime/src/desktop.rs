@@ -1,4 +1,5 @@
-use aidesk_rc::{CommandClient, GuiRequest, ShotOptions};
+use crate::command::CommandClient;
+use aidesk_rc::{GuiRequest, ShotOptions};
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;

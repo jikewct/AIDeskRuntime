@@ -19,6 +19,10 @@ async fn service_uses_device_identity_rejects_duplicates_and_restarts() -> Resul
     let rc = timeout(Duration::from_secs(15), RcService::start(&identity)).await??;
     let checks = async {
         ensure!(rc.endpoint_id() == identity.endpoint_id && !rc.is_closed());
+        ensure!(
+            !dir.path().join("node-ipc.json").exists(),
+            "RcService must not start Runtime IPC"
+        );
         match timeout(Duration::from_secs(15), RcService::start(&identity)).await? {
             Ok(duplicate) => {
                 duplicate.stop().await;
