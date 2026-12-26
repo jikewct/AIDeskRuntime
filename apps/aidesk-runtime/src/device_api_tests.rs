@@ -5,7 +5,7 @@ use anyhow::ensure;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -38,6 +38,7 @@ struct Mock {
     unavailable: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
     registrations: Arc<AtomicUsize>,
+    enrollments: Arc<AtomicUsize>,
     slow: Arc<AtomicBool>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -63,41 +64,65 @@ async fn me(State(s): State<Mock>) -> Response {
     }
 }
 
-async fn challenge(State(s): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+async fn challenge(
+    State(s): State<Mock>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     assert_eq!(body["endpoint_id"], s.endpoint);
     let challenge_id = "c".repeat(64);
-    let message = format!(
-        "aidesk/device-registration/v1\n{challenge_id}\n1\n{}",
-        s.endpoint
-    );
+    let message = if headers.contains_key("authorization") {
+        format!(
+            "aidesk/device-registration/v1\n{challenge_id}\n1\n{}",
+            s.endpoint
+        )
+    } else {
+        format!(
+            "aidesk/device-registration/v2\n{challenge_id}\n{}",
+            s.endpoint
+        )
+    };
     Json(json!({"challenge_id":challenge_id,"message":message,"expires_in":30}))
 }
 
-async fn register_device(State(s): State<Mock>, Json(body): Json<Value>) -> Json<Value> {
+async fn register_device(
+    State(s): State<Mock>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     assert_eq!(body["signature"].as_str().unwrap().len(), 128);
     assert_eq!(body["platform"], std::env::consts::OS);
     assert_eq!(body["runtime_version"], env!("CARGO_PKG_VERSION"));
     s.writes.fetch_add(1, Ordering::SeqCst);
-    s.registrations.fetch_add(1, Ordering::SeqCst);
-    s.bound.store(true, Ordering::SeqCst);
-    Json(device(&s.endpoint, CODE))
+    let mut result = device(&s.endpoint, CODE);
+    if headers.contains_key("authorization") {
+        s.registrations.fetch_add(1, Ordering::SeqCst);
+        s.bound.store(true, Ordering::SeqCst);
+    } else {
+        s.enrollments.fetch_add(1, Ordering::SeqCst);
+        result["bound_at"] = Value::Null;
+    }
+    Json(result)
 }
 
 async fn heartbeat(
     State(s): State<Mock>,
     Path(code): Path<String>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
+    if s.unavailable.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     assert_eq!(body["signature"].as_str().unwrap().len(), 128);
     s.writes.fetch_add(1, Ordering::SeqCst);
     let mut d = device(&s.endpoint, &code);
     d["online"] = json!(true);
-    Json(d)
+    Json(d).into_response()
 }
 
 async fn list(State(s): State<Mock>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     if s.second_account.load(Ordering::SeqCst) {
-        return Json(json!({"devices":[device(&s.endpoint, "0000000003")],"next_cursor":null}));
+        return Json(json!({"devices":[device(&s.endpoint, CODE)],"next_cursor":null}));
     }
     if !s.bound.load(Ordering::SeqCst) {
         return Json(json!({"devices":[device(&"11".repeat(32), CODE)],"next_cursor":null}));
@@ -152,6 +177,7 @@ impl Fixture {
             unavailable: Arc::new(AtomicBool::new(false)),
             writes: Arc::new(AtomicUsize::new(0)),
             registrations: Arc::new(AtomicUsize::new(0)),
+            enrollments: Arc::new(AtomicUsize::new(0)),
             slow: Arc::new(AtomicBool::new(false)),
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -170,11 +196,14 @@ impl Fixture {
             .route("/api/v1/devices", get(list))
             .route("/api/v1/devices/challenges", post(challenge))
             .route("/api/v1/devices/register", post(register_device))
-            .route("/api/v1/devices/{code}/heartbeat/challenges", post(|State(s): State<Mock>, Path(code): Path<String>| async move {
+            .route("/api/v1/devices/{code}/heartbeat/challenges", post(|State(s): State<Mock>, Path(code): Path<String>, headers: HeaderMap| async move {
                 let user_id = if s.second_account.load(Ordering::SeqCst) { "2" } else { "1" };
-                assert_eq!(code, if user_id == "2" { "0000000003" } else { CODE });
+                assert_eq!(code, CODE);
                 let id = "c".repeat(64);
-                Json(json!({"challenge_id":id,"message":format!("aidesk/device-heartbeat/v1\n{id}\n{user_id}\n{code}\n{}", s.endpoint),"expires_in":30}))
+                let message = if headers.contains_key("authorization") {
+                    format!("aidesk/device-heartbeat/v1\n{id}\n{user_id}\n{code}\n{}", s.endpoint)
+                } else { format!("aidesk/device-heartbeat/v2\n{id}\n{code}\n{}", s.endpoint) };
+                Json(json!({"challenge_id":id,"message":message,"expires_in":30}))
             }))
             .route("/api/v1/devices/{code}/heartbeat", post(heartbeat))
             .route("/api/v1/devices/{code}", get(|State(s): State<Mock>, Path(code): Path<String>| async move {
@@ -443,31 +472,30 @@ async fn concurrent_device_writes_are_rejected_and_shutdown_drains_accepted_writ
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automatic_heartbeat_observes_binding_session_and_exclusive_service_access() -> Result<()> {
+async fn automatic_heartbeat_is_independent_of_binding_and_account_session() -> Result<()> {
     let f = Fixture::new().await?;
-    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
+    let first = f.api.heartbeat_tick().await.unwrap().unwrap();
+    ensure!(first.device_code == CODE && first.online);
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 1);
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 0);
     f.login().await?;
-    let device = f.api.heartbeat_tick().await.unwrap().unwrap();
-    ensure!(device.device_code == CODE && device.online);
-    ensure!(f.mock.writes.load(Ordering::SeqCst) == 1);
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     f.mock.bound.store(false, Ordering::SeqCst);
-    ensure!(f.api.heartbeat_tick().await.unwrap().is_none());
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     ensure!(
-        f.mock.writes.load(Ordering::SeqCst) == 1,
-        "unbound identities must not register or heartbeat"
+        f.mock.registrations.load(Ordering::SeqCst) == 0,
+        "explicit unbinding was reversed"
     );
-    f.mock.bound.store(true, Ordering::SeqCst);
     let service = f.api.service.lock().await;
     ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "busy");
     drop(service);
     f.mock.revoked.store(true, Ordering::SeqCst);
-    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
-    ensure!(f.mock.writes.load(Ordering::SeqCst) == 1);
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     f.mock.revoked.store(false, Ordering::SeqCst);
     f.login().await?;
     f.store.clear(&f.api.origin)?;
-    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
-    ensure!(f.mock.writes.load(Ordering::SeqCst) == 1);
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().device_code == CODE);
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 1);
     Ok(())
 }
 
@@ -478,6 +506,29 @@ async fn wait_heartbeat(f: &Fixture, state: &str) -> Result<()> {
         }
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registration_and_manual_heartbeat_work_without_an_account() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.mock.bound.store(false, Ordering::SeqCst);
+    let registered = f.call("device.register", json!({"name":"Guest"})).await?;
+    ensure!(registered["result"]["device_code"] == CODE);
+    ensure!(registered["result"]["bound_at"].is_null());
+    ensure!(f.call("runtime.info", json!({})).await?["result"]["heartbeat"]["device_code"] == CODE);
+    ensure!(
+        f.call("device.heartbeat", json!({"device_code":CODE}))
+            .await?["result"]["online"]
+            == true
+    );
+    ensure!(f.call("auth.restore", json!({})).await?["result"]["authenticated"] == false);
+    ensure!(
+        f.call("device.bind", json!({"name":"Guest"})).await?["error"]["code"]
+            == "not_authenticated"
+    );
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 0);
+    ensure!(!f.mock.bound.load(Ordering::SeqCst));
     Ok(())
 }
 
@@ -496,6 +547,10 @@ async fn automatic_heartbeat_retries_renews_and_stops_without_duplicate_writes()
     wait_heartbeat(&f, "retrying").await?;
     let status = f.call("device.heartbeat.status", json!({})).await?;
     ensure!(status["result"]["error"] == "server_error");
+    ensure!(
+        status["result"]["device_code"] == CODE,
+        "registration code disappeared during a heartbeat retry"
+    );
     f.mock.unavailable.store(false, Ordering::SeqCst);
     wait_heartbeat(&f, "online").await?;
     ensure!(f.api.heartbeat_status().last_success_at.is_some());
@@ -506,9 +561,10 @@ async fn automatic_heartbeat_retries_renews_and_stops_without_duplicate_writes()
     })
     .await?;
     f.store.clear(&f.api.origin)?;
-    wait_heartbeat(&f, "not_authenticated").await?;
-    ensure!(f.api.heartbeat_status().device_code.is_none());
-    ensure!(f.api.heartbeat_status().last_success_at.is_none());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    ensure!(f.api.heartbeat_status().state == "online");
+    ensure!(f.api.heartbeat_status().device_code.as_deref() == Some(CODE));
+    ensure!(f.api.heartbeat_status().last_success_at.is_some());
     worker.stop().await;
     ensure!(f.api.heartbeat_status().state == "stopped");
     let writes = f.mock.writes.load(Ordering::SeqCst);
@@ -522,7 +578,7 @@ async fn automatic_heartbeat_retries_renews_and_stops_without_duplicate_writes()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn automatic_heartbeat_reloads_device_code_after_an_external_account_switch() -> Result<()> {
+async fn automatic_heartbeat_keeps_device_code_after_an_external_account_switch() -> Result<()> {
     let f = Fixture::new().await?;
     f.login().await?;
     ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().device_code == CODE);
@@ -535,47 +591,50 @@ async fn automatic_heartbeat_reloads_device_code_after_an_external_account_switc
     f.store.save(&f.api.origin, &switched)?;
     f.mock.second_account.store(true, Ordering::SeqCst);
     let device = f.api.heartbeat_tick().await.unwrap().unwrap();
-    ensure!(device.device_code == "0000000003" && device.online);
+    ensure!(device.device_code == CODE && device.online);
     ensure!(f.api.service.lock().await.current_user().unwrap().username == "bob");
-    ensure!(f.mock.writes.load(Ordering::SeqCst) == 2);
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 1);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn first_start_registers_then_heartbeats_and_remembers_explicit_unbinding() -> Result<()> {
+async fn first_start_enrolls_without_login_and_preserves_unbinding_across_restart() -> Result<()> {
     let f = Fixture::new().await?;
     f.mock.bound.store(false, Ordering::SeqCst);
-    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
-    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 0);
-    f.login().await?;
     let device = f.api.heartbeat_tick().await.unwrap().unwrap();
     ensure!(device.device_code == CODE && device.online);
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 1);
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 0);
+    ensure!(!f.mock.bound.load(Ordering::SeqCst));
+    f.login().await?;
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     ensure!(f.mock.registrations.load(Ordering::SeqCst) == 1);
-    ensure!(
-        f.mock.writes.load(Ordering::SeqCst) == 2,
-        "registration must be followed by a heartbeat"
-    );
     f.api.heartbeat_tick().await.unwrap();
-    ensure!(
-        f.mock.registrations.load(Ordering::SeqCst) == 1,
-        "existing bindings must not re-register"
-    );
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 1);
     f.mock.bound.store(false, Ordering::SeqCst);
-    ensure!(f.api.heartbeat_tick().await.unwrap().is_none());
-    // Recreating the service simulates a host restart with the same identity.
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     let mut config = ClientConfig::new(&f.api.origin);
     config.use_proxy_env = false;
     let mut service =
         DeviceService::with_data_dir(AuthClient::new(config)?, f.store.clone(), f.dir.path());
     service.prepare_local_identity().await?;
     let restarted = DeviceApi::new(service)?;
-    ensure!(restarted.heartbeat_tick().await.unwrap().is_none());
+    ensure!(
+        restarted
+            .heartbeat_tick()
+            .await
+            .unwrap()
+            .unwrap()
+            .device_code
+            == CODE
+    );
+    ensure!(f.mock.enrollments.load(Ordering::SeqCst) == 2);
     ensure!(
         f.mock.registrations.load(Ordering::SeqCst) == 1,
-        "restart must respect a removed binding"
+        "restart rebound an explicitly unbound device"
     );
     let registration = f
-        .call("device.register", json!({"name":"Explicit rebind"}))
+        .call("device.bind", json!({"name":"Explicit rebind"}))
         .await?;
     ensure!(registration["result"]["device_code"] == CODE);
     ensure!(restarted.heartbeat_tick().await.unwrap().unwrap().online);
@@ -596,7 +655,7 @@ async fn verified_membership_reaches_node_and_is_cleared_after_logout() -> Resul
     f.api.heartbeat_tick().await.unwrap();
     ensure!(updates.lock().unwrap().last() == Some(&vec!["11".repeat(32)]));
     f.store.clear(&f.api.origin)?;
-    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
+    ensure!(f.api.heartbeat_tick().await.unwrap().unwrap().online);
     ensure!(updates.lock().unwrap().last().unwrap().is_empty());
     Ok(())
 }

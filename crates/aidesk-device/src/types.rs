@@ -26,7 +26,7 @@ pub struct Device {
     pub platform: String,
     pub runtime_version: String,
     pub created_at: String,
-    pub bound_at: String,
+    pub bound_at: Option<String>,
     #[serde(default)]
     pub last_seen_at: Option<String>,
     #[serde(default)]

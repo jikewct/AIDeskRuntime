@@ -39,7 +39,7 @@ AIDESK_HOST_BIND=0.0.0.0 AIDESK_HTTP_PORT=8080 ./deploy/up.sh
 | `AIDESK_HOST_BIND` | `127.0.0.1` | 宿主机监听地址 |
 | `AIDESK_HTTP_PORT` | `8080` | 宿主机 HTTP 端口 |
 | `AIDESK_ADMIN_USERNAME` | `operator` | 初始化管理员名 |
-| `AIDESK_SESSION_TTL_SECONDS` | `86400` | 账号会话有效期，含心跳所用会话 |
+| `AIDESK_SESSION_TTL_SECONDS` | `86400` | 账号会话有效期，不影响设备心跳 |
 | `AIDESK_SECRETS_DIR` | `.deploy/secrets` | 密码与数据库 URL 文件目录 |
 | `RUST_LOG` | `info` | 服务端日志过滤 |
 
@@ -82,11 +82,13 @@ docker compose down
 
 ## 心跳使用
 
-在设备上先登录并注册设备。Runtime 通过 DeviceService 自动创建、复用本机密钥，无需传入密钥文件：
+在设备上启动 host 或 lobby，即可自动注册设备并保持心跳，无需账号登录。Runtime 通过 DeviceService 创建、复用本机密钥：
 
 ```bash
 export AIDESK_SERVER_URL='https://your-aidesk-server.example'
-cargo run -p aidesk-runtime --locked -- login --username alice
+# 在独立终端保持 host 运行，也可启动 desktop 构建的 lobby
+cargo run -p aidesk-runtime --locked -- host
+# 另一个终端可查询注册结果和手动诊断心跳
 cargo run -p aidesk-runtime --locked -- register-device --name '开发电脑'
 cargo run -p aidesk-runtime --locked -- heartbeat 0123456789
 # 单次验收
@@ -95,9 +97,9 @@ cargo run -p aidesk-runtime --locked -- heartbeat 0123456789 --once
 
 将示例设备码替换为实际返回值。默认路径和 `--data-dir` 见 [Runtime 说明](../apps/aidesk-runtime/README.md)。
 持续模式立即发送首个心跳，此后每 30 秒发送，Ctrl-C / SIGTERM 结束。
-网络错误、429 和服务端 5xx 在下次周期重试；账号失效、解绑或签名错误停止并报告错误。
-默认登录会话 24 小时到期后需要重新登录；本阶段没有长期设备凭据和自动续期。
-Runtime 尚未自动启动 rc Node，在线表示心跳进程最近报到，不保证 rc 可以远程连接。
+网络错误、429 和服务端 5xx 自动重试，设备心跳只使用设备密钥，不依赖账号会话或绑定。
+账号登录用于绑定和管理设备，默认账号会话 24 小时到期后需要重新登录，但不影响设备心跳。
+在线表示设备进程最近报到，不保证已取得远控路由或控制授权。
 心跳协议与在线判定见 [设备接口](../apps/aidesk-server/DEVICES.md)。
 
 ## 验收

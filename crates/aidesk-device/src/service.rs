@@ -14,6 +14,7 @@ pub struct DeviceService {
     devices: Vec<Device>,
     identity_path: Option<PathBuf>,
     identity: Option<Arc<DeviceIdentity>>,
+    local_device: Option<Device>,
 }
 
 impl DeviceService {
@@ -25,6 +26,7 @@ impl DeviceService {
             devices: Vec::new(),
             identity_path: None,
             identity: None,
+            local_device: None,
         }
     }
 
@@ -98,6 +100,10 @@ impl DeviceService {
     /// In-memory snapshot from the last successful fetch or device operation.
     pub fn cached_devices(&self) -> &[Device] {
         &self.devices
+    }
+
+    pub fn local_device(&self) -> Option<&Device> {
+        self.local_device.as_ref()
     }
 
     async fn load(&self) -> Result<Option<Session>, Error> {
@@ -266,12 +272,40 @@ impl DeviceService {
         self.checked(result).await
     }
 
-    /// Register a new local identity on first use, then maintain its presence.
-    /// Remember known bindings across restarts so explicit unbinds persist.
+    /// Registration and presence never read account credentials.
+    pub async fn enroll_local_device(
+        &mut self,
+        metadata: &DeviceMetadata,
+    ) -> Result<Device, Error> {
+        let identity = self.identity().await?;
+        let device = self.client.enroll_device(&identity, metadata).await?;
+        self.local_device = Some(device.clone());
+        Ok(device)
+    }
+
     pub async fn heartbeat_local_device(
         &mut self,
         metadata: &DeviceMetadata,
     ) -> Result<Option<Device>, Error> {
+        if self.local_device.is_none() {
+            self.enroll_local_device(metadata).await?;
+        }
+        let code = self.local_device.as_ref().unwrap().device_code.clone();
+        let identity = self.identity().await?;
+        let result = self.client.device_heartbeat(&code, &identity).await;
+        // A reset/replaced server may have forgotten this identity. Re-enroll
+        // on the next tick without ever replacing the local key.
+        if matches!(&result, Err(Error::Api { status: 404, .. })) {
+            self.local_device = None;
+        }
+        let device = result?;
+        self.local_device = Some(device.clone());
+        Ok(Some(device))
+    }
+
+    /// Account binding and membership are separate from device presence.
+    /// Remember known bindings across restarts so explicit unbinds persist.
+    pub async fn sync_account_devices(&mut self, metadata: &DeviceMetadata) -> Result<(), Error> {
         if !self.reload_session().await? {
             return Err(Error::NotAuthenticated);
         }
@@ -282,10 +316,9 @@ impl DeviceService {
             .iter()
             .find(|device| device.endpoint_id == endpoint)
             .map(|device| device.device_code.clone());
-        let code = match code {
-            Some(code) => {
+        match code {
+            Some(_) => {
                 self.remember_local_registration().await?;
-                code
             }
             None => {
                 let marker = self.local_registration_marker()?;
@@ -294,12 +327,12 @@ impl DeviceService {
                     .map_err(|_| IdentityError::InitializationFailed)?
                     .map_err(IdentityError::from)?;
                 if known {
-                    return Ok(None);
+                    return Ok(());
                 }
-                self.register_local_device(metadata).await?.device_code
+                self.register_local_device(metadata).await?;
             }
-        };
-        self.heartbeat(&code).await.map(Some)
+        }
+        Ok(())
     }
 
     fn local_registration_marker(&self) -> Result<PathBuf, Error> {
@@ -347,11 +380,14 @@ impl DeviceService {
     }
 
     pub async fn heartbeat(&mut self, code: &str) -> Result<Device, Error> {
-        let session = self.session()?;
         let identity = self.identity().await?;
-        let result = self.client.heartbeat(&session, code, &identity).await;
-        let device = self.checked(result).await?;
-        self.cache(device.clone());
+        let device = self.client.device_heartbeat(code, &identity).await?;
+        self.local_device = Some(device.clone());
+        // Keep the account snapshot's binding metadata intact.
+        if let Some(cached) = self.devices.iter_mut().find(|d| d.device_code == code) {
+            cached.online = device.online;
+            cached.last_seen_at = device.last_seen_at.clone();
+        }
         Ok(device)
     }
 

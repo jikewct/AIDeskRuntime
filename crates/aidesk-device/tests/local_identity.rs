@@ -110,3 +110,48 @@ fn invalid_existing_keys_are_never_replaced() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn device_only_proofs_reject_other_accounts_devices_and_purposes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let identity = DeviceIdentity::load_or_create(dir.path().join("device.key"))?;
+    let id = "c".repeat(64);
+    let endpoint = identity.endpoint_id();
+    let registration = format!("aidesk/device-registration/v2\n{id}\n{endpoint}");
+    ensure!(
+        identity
+            .sign_device_challenge(None, &id, &registration)
+            .is_ok()
+    );
+    ensure!(
+        identity
+            .sign_device_challenge(Some("0123456789"), &id, &registration)
+            .is_err()
+    );
+    let heartbeat = format!("aidesk/device-heartbeat/v2\n{id}\n0123456789\n{endpoint}");
+    ensure!(
+        identity
+            .sign_device_challenge(Some("0123456789"), &id, &heartbeat)
+            .is_ok()
+    );
+    ensure!(
+        identity
+            .sign_device_challenge(Some("0123456788"), &id, &heartbeat)
+            .is_err()
+    );
+    ensure!(
+        identity
+            .sign_device_challenge(None, &"d".repeat(64), &registration)
+            .is_err()
+    );
+    let foreign = format!("aidesk/device-registration/v2\n{id}\n{}", "11".repeat(32));
+    ensure!(identity.sign_device_challenge(None, &id, &foreign).is_err());
+    let account = format!("aidesk/device-registration/v1\n{id}\n1\n{endpoint}");
+    ensure!(identity.sign_device_challenge(None, &id, &account).is_err());
+    ensure!(
+        identity
+            .sign_registration_challenge("1", &id, &registration)
+            .is_err()
+    );
+    Ok(())
+}

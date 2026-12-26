@@ -59,14 +59,16 @@ cargo run -p aidesk-runtime --locked -- logout
 Runtime 启动时调用 `prepare_local_identity()`，首次创建、以后加载本机密钥；`identity` 命令可离线查看身份。
 默认使用当前用户主目录下 `~/.aidesk/device.key`，CLI 支持 `--data-dir` / AIDESK_DATA_DIR。
 库宿主可使用 `DeviceService::with_data_dir(client, store, path)` 指定目录，测试应使用临时目录。
-`register_local_device(&metadata)` 和 `heartbeat(code)` 都使用 Service 自己持有的身份，不再由调用方传入密钥。
-`heartbeat_local_device(&metadata)` 重新读取共享会话、刷新账号设备并按本机 endpoint 匹配绑定后上报；
-首次未注册时自动注册并立即上报；已知设备被解绑后返回 `None`，未登录返回 `NotAuthenticated`。
-注册历史在数据目录中按服务地址、账号和身份隔离并持久化，重启不会恢复已知解绑。定时调度由 Runtime Host 管理。
+`enroll_local_device(&metadata)` 使用本机密钥获取设备码，不读取账号凭据，也不创建账号绑定。
+`heartbeat_local_device(&metadata)` 在首次使用时自动注册，再凭设备密钥上报心跳；未登录或解绑后仍正常工作。
+`heartbeat(code)` 可手动发送同样的设备心跳。`local_device()` 返回本进程最近的本机注册资料，独立于账号快照。
+`register_local_device(&metadata)` 保留为账号绑定入口，需要有效会话；`sync_account_devices(&metadata)`
+负责恢复会话、查询账号设备并为首次加入账号的本机身份自动绑定。
+绑定历史按服务地址、账号和身份持久化，重启不会恢复显式解绑。定时调度由 Runtime Host 管理。
 初始化采用临时文件完整写入后原子发布且不覆盖已有文件；并发启动复用同一密钥，损坏或不可读时不重建。
 身份不随账号、服务地址、退出和解绑变化；新目录代表新身份。
-注册和心跳先请求挑战，核对固定协议域、账号、公钥与挑战 ID 后签名，不上传私钥。
-Node 尚未集成到 Runtime 启动流程，后续使用 `LocalDeviceInfo.key_path` 指定同一身份。
+注册和心跳先请求 v2 设备挑战，核对固定协议域、设备码（心跳）、公钥与挑战 ID 后签名，不上传私钥。账号绑定使用带账号上下文的 v1 挑战，二者不能混用。
+Runtime Node 通过 `LocalDeviceInfo.key_path` 复用同一身份。
 完整命令及默认路径见 [Runtime 说明](../../apps/aidesk-runtime/README.md)。
 
 ## 会话与错误处理

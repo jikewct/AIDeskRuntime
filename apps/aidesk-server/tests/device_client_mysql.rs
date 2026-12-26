@@ -1,8 +1,8 @@
 mod common;
 
 use aidesk_device::{
-    AuthClient, ClientConfig, DeviceMetadata, DeviceService, Error, MemorySessionStore,
-    SessionStore,
+    AuthClient, ClientConfig, DeviceMetadata, DeviceService, Error, MemorySessionStore, Session,
+    SessionStore, StorageError,
 };
 use aidesk_server::{AppState, migrate, router};
 use anyhow::{Context, Result, ensure};
@@ -12,6 +12,19 @@ use sqlx::MySqlPool;
 use std::{sync::Arc, time::Duration};
 
 const PASSWORD: &str = "client-integration-password";
+
+struct UnavailableStore;
+impl SessionStore for UnavailableStore {
+    fn load(&self, _: &str) -> std::result::Result<Option<Session>, StorageError> {
+        Err(StorageError::Unavailable)
+    }
+    fn save(&self, _: &str, _: &Session) -> std::result::Result<(), StorageError> {
+        Err(StorageError::Unavailable)
+    }
+    fn clear(&self, _: &str) -> std::result::Result<(), StorageError> {
+        Err(StorageError::Unavailable)
+    }
+}
 
 async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
     migrate(&pool).await?;
@@ -53,14 +66,27 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
         let dir = tempfile::tempdir()?;
         let first_dir = dir.path().join("first");
         let mut alice = DeviceService::with_data_dir(client.clone(), alice_store.clone(), &first_dir);
+        let metadata = DeviceMetadata { name:"客户端测试电脑".into(), platform:"macos".into(), runtime_version:"0.1.0".into() };
+        let mut without_credentials = DeviceService::with_data_dir(client.clone(), Arc::new(UnavailableStore), &first_dir);
+        let independent = without_credentials.heartbeat_local_device(&metadata).await?.context("device heartbeat depends on credential storage")?;
+        // A fresh device obtains its code and maintains presence without any
+        // account or credential-store entry. Enrollment does not bind it.
+        let anonymous = alice.enroll_local_device(&metadata).await?;
+        ensure!(anonymous.device_code == independent.device_code);
+        ensure!(anonymous.bound_at.is_none());
+        ensure!(alice.current_user().is_none() && alice_store.load(&scope)?.is_none());
+        ensure!(alice.heartbeat_local_device(&metadata).await?.context("missing device")?.online);
+        let bindings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_devices")
+            .fetch_one(&pool).await?;
+        ensure!(bindings == 0);
         let user = alice.register_account("alice", PASSWORD).await?;
         alice.login("alice", PASSWORD).await?;
         ensure!(alice.me().await? == user);
         let identity = alice.prepare_local_identity().await?;
         let key_path = identity.key_path.clone();
         let key_bytes = std::fs::read(&key_path)?;
-        let metadata = DeviceMetadata { name:"客户端测试电脑".into(), platform:"macos".into(), runtime_version:"0.1.0".into() };
         let registered = alice.register_local_device(&metadata).await?;
+        ensure!(registered.device_code == anonymous.device_code && registered.bound_at.is_some());
         let repeated = alice.register_local_device(&metadata).await?;
         ensure!(registered.id == repeated.id && registered.device_code == repeated.device_code);
         ensure!(alice.cached_devices().len() == 1);
@@ -83,13 +109,14 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
         ensure!(restored.current_user() == Some(&user));
         ensure!(restored.refresh_devices().await?.len() == 2);
         restored.logout().await?;
+        ensure!(restored.heartbeat_local_device(&metadata).await?.context("missing device after logout")?.device_code == registered.device_code);
         ensure!(restored.current_user().is_none() && restored.cached_devices().is_empty());
         ensure!(alice_store.load(&scope)?.is_none());
         ensure!(alice.refresh_devices().await.is_err_and(|error| error.is_unauthorized()));
         ensure!(alice.current_user().is_none() && alice.cached_devices().is_empty());
         alice.login("alice", PASSWORD).await?;
         alice.refresh_devices().await?;
-        ensure!(!alice.device(&registered.device_code).await?.online, "revoked heartbeat session stayed online");
+        ensure!(alice.device(&registered.device_code).await?.online, "account logout incorrectly cleared device presence");
 
         let mut bob = DeviceService::with_data_dir(client.clone(), bob_store.clone(), &first_dir);
         let bob_user = bob.login("bob", PASSWORD).await?;
@@ -98,6 +125,7 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
         ensure!(matches!(bob.device(&registered.device_code).await, Err(Error::Api { status:404,.. })));
         ensure!(bob.current_user().is_some(), "ordinary API error cleared a valid session");
         alice.unbind_device(&registered.device_code).await?;
+        ensure!(alice.heartbeat_local_device(&metadata).await?.context("missing unbound device")?.online);
         ensure!(alice.cached_devices().len() == 1);
         let rebound = bob.register_local_device(&metadata).await?;
         ensure!(rebound.id == registered.id && rebound.device_code == registered.device_code);

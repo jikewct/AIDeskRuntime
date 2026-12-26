@@ -66,6 +66,15 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
     })
     .await??;
     let result = client.request("device.directory", json!({})).await;
+    let info = client.request("runtime.info", json!({})).await?;
+    let local_code = info["heartbeat"]["device_code"].as_str().map(str::to_owned);
+    let local_status = local_code
+        .as_ref()
+        .map(|code| format!("本机设备号 {code}"))
+        .unwrap_or_else(|| match info["heartbeat"]["state"].as_str() {
+            Some("retrying" | "error") => "暂时无法获取本机设备号，正在重试连接服务器".into(),
+            _ => "正在获取本机设备号…".into(),
+        });
     let directory: AccountDirectory = match result {
         Ok(value) => serde_json::from_value(value)?,
         Err(error) => {
@@ -73,26 +82,32 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
                 return Err(error);
             };
             return Ok(LobbyDirectory {
-                message: match remote.code.as_str() {
-                    "not_authenticated" => {
-                        "尚未登录或会话已失效，请先运行 adrt login，再刷新账号设备"
+                message: format!(
+                    "{local_status} · {}",
+                    match remote.code.as_str() {
+                        "not_authenticated" => {
+                            "尚未登录账号，可运行 adrt login 绑定和管理账号设备"
+                        }
+                        "busy" => "账号服务正在处理其他请求，请稍后刷新",
+                        "method_not_found" => "当前 host 不支持账号设备目录，请更新并重启 host",
+                        _ => "账号设备刷新失败，请检查 Runtime 的账号服务地址和网络后重试",
                     }
-                    "busy" => "账号服务正在处理其他请求，请稍后刷新",
-                    "method_not_found" => "当前 host 不支持账号设备目录，请更新并重启 host",
-                    _ => "账号设备刷新失败，请检查 Runtime 的账号服务地址和网络后重试",
-                }
-                .into(),
+                ),
                 ..Default::default()
             });
         }
     };
     let username = directory.user.username;
-    let local_code = directory
-        .devices
-        .iter()
-        .find(|device| device.endpoint_id == endpoint_id)
-        .map(|device| format!("本机设备号 {}", device.device_code))
-        .unwrap_or_else(|| "本机未绑定".into());
+    let local_code = local_code
+        .or_else(|| {
+            directory
+                .devices
+                .iter()
+                .find(|device| device.endpoint_id == endpoint_id)
+                .map(|device| device.device_code.clone())
+        })
+        .map(|code| format!("本机设备号 {code}"))
+        .unwrap_or(local_status);
     let devices = directory
         .devices
         .iter()
@@ -212,10 +227,15 @@ mod tests {
             Arc::new(|_| anyhow::bail!("unexpected rc request")),
             &identity.key_path,
             identity.endpoint_id.clone(),
-            api,
+            api.clone(),
         )
         .await?;
         let state = RwLock::new(LobbyDirectory::default());
+        api.set_heartbeat_status(crate::heartbeat::Status {
+            state: "online",
+            device_code: Some("0000000001".into()),
+            ..Default::default()
+        });
         update(&state, identity.clone()).await;
         assert_eq!(state.read().unwrap().devices.len(), 2);
         assert_eq!(state.read().unwrap().devices[0].device_code, "0000000001");
@@ -230,6 +250,13 @@ mod tests {
         update(&state, identity.clone()).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(state.read().unwrap().message.contains("adrt login"));
+        assert!(
+            state
+                .read()
+                .unwrap()
+                .message
+                .contains("本机设备号 0000000001")
+        );
         assert!(store.load(client.server_origin())?.is_none());
         // A missing shared session never queries the HTTP directory.
         update(&state, identity.clone()).await;

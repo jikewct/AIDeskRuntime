@@ -108,6 +108,11 @@ enum Command {
         #[arg(long, default_value = std::env::consts::OS)]
         platform: String,
     },
+    /// Bind this device to the logged-in account (also used to rebind after unbinding).
+    BindDevice {
+        #[arg(long)]
+        name: String,
+    },
     ShowDevice {
         device_code: String,
     },
@@ -232,6 +237,7 @@ async fn run(cli: Cli) -> Result<()> {
             host.request("device.register", json!({"name":name}))
                 .await?
         }
+        Command::BindDevice { name } => host.request("device.bind", json!({"name":name})).await?,
         Command::ShowDevice { device_code } => {
             host.request("device.get", json!({"device_code":device_code}))
                 .await?

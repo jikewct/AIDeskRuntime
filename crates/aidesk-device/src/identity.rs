@@ -96,6 +96,39 @@ impl DeviceIdentity {
         hex(self.0.public().as_bytes())
     }
 
+    /// Device-only proofs have their own domain, independent of account proofs.
+    pub fn sign_device_challenge(
+        &self,
+        device_code: Option<&str>,
+        challenge_id: &str,
+        message: &str,
+    ) -> Result<String, IdentityError> {
+        if challenge_id.len() != 64
+            || !challenge_id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(IdentityError::InvalidChallenge);
+        }
+        let expected = match device_code {
+            Some(code) if code.len() == 10 && code.bytes().all(|b| b.is_ascii_digit()) => {
+                format!(
+                    "aidesk/device-heartbeat/v2\n{challenge_id}\n{code}\n{}",
+                    self.endpoint_id()
+                )
+            }
+            Some(_) => return Err(IdentityError::InvalidChallenge),
+            None => format!(
+                "aidesk/device-registration/v2\n{challenge_id}\n{}",
+                self.endpoint_id()
+            ),
+        };
+        if message != expected {
+            return Err(IdentityError::InvalidChallenge);
+        }
+        Ok(hex(&self.0.sign(message.as_bytes()).to_bytes()))
+    }
+
     pub fn sign_heartbeat_challenge(
         &self,
         user_id: &str,

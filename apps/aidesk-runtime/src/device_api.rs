@@ -15,6 +15,7 @@ const METHODS: &[&str] = &[
     "auth.restore",
     "auth.me",
     "device.register",
+    "device.bind",
     "device.list",
     "device.directory",
     "device.get",
@@ -154,6 +155,7 @@ enum Operation {
     Logout,
     Restore,
     Me,
+    BindDevice(RegisterDevice),
     RegisterDevice(RegisterDevice),
     List,
     Directory,
@@ -204,6 +206,7 @@ impl Operation {
                 let _: Empty = params(value)?;
                 Self::Me
             }
+            "device.bind" => Self::BindDevice(params(value)?),
             "device.register" => Self::RegisterDevice(params(value)?),
             "device.list" => {
                 let _: Empty = params(value)?;
@@ -327,6 +330,20 @@ impl DeviceApi {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
         let mut service = self.service.lock().await;
+        if let Operation::RegisterDevice(p) = operation {
+            let device = service
+                .enroll_local_device(&DeviceMetadata {
+                    name: p.name,
+                    platform: std::env::consts::OS.into(),
+                    runtime_version: env!("CARGO_PKG_VERSION").into(),
+                })
+                .await?;
+            self.heartbeat.write().unwrap().device_code = Some(device.device_code.clone());
+            return Ok(json!(device));
+        }
+        if let Operation::Heartbeat(p) = operation {
+            return Ok(json!(service.heartbeat(&p.device_code).await?));
+        }
         if let Operation::Register(p) = operation {
             return Ok(json!(
                 service.register_account(&p.username, &p.password).await?
@@ -360,7 +377,7 @@ impl DeviceApi {
             _ if !authenticated => Err(Error::NotAuthenticated.into()),
             // reload_session has just validated and refreshed this user.
             Operation::Me => Ok(json!(service.current_user())),
-            Operation::RegisterDevice(p) => Ok(json!(
+            Operation::BindDevice(p) => Ok(json!(
                 service
                     .register_local_device(&DeviceMetadata {
                         name: p.name,
@@ -387,10 +404,11 @@ impl DeviceApi {
                 service.unbind_device(&p.device_code).await?;
                 Ok(Value::Null)
             }
-            Operation::Heartbeat(p) => Ok(json!(service.heartbeat(&p.device_code).await?)),
             Operation::Info
             | Operation::Identity
             | Operation::HeartbeatStatus
+            | Operation::RegisterDevice(_)
+            | Operation::Heartbeat(_)
             | Operation::Register(_) => unreachable!(),
         }
     }
@@ -410,22 +428,27 @@ impl DeviceApi {
         let mut service = self.service.try_lock().map_err(|_| {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
-        let result = service
-            .heartbeat_local_device(&DeviceMetadata {
-                name: match std::env::consts::OS {
-                    "macos" => "Mac",
-                    "windows" => "Windows PC",
-                    "linux" => "Linux PC",
-                    _ => "AIDesk Device",
-                }
-                .into(),
-                platform: std::env::consts::OS.into(),
-                runtime_version: env!("CARGO_PKG_VERSION").into(),
-            })
-            .await;
-        match &result {
-            Ok(Some(_)) => self.sync_directory_peers(service.cached_devices())?,
-            _ => self.sync_account_peers(&[])?,
+        let metadata = DeviceMetadata {
+            name: match std::env::consts::OS {
+                "macos" => "Mac",
+                "windows" => "Windows PC",
+                "linux" => "Linux PC",
+                _ => "AIDesk Device",
+            }
+            .into(),
+            platform: std::env::consts::OS.into(),
+            runtime_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let result = service.heartbeat_local_device(&metadata).await;
+        if let Some(device) = service.local_device() {
+            self.heartbeat.write().unwrap().device_code = Some(device.device_code.clone());
+        }
+        // Account errors must not turn a live, authenticated device offline.
+        // Clear peer privileges whenever membership cannot be revalidated.
+        if service.sync_account_devices(&metadata).await.is_ok() {
+            self.sync_directory_peers(service.cached_devices())?;
+        } else {
+            self.sync_account_peers(&[])?;
         }
         result.map_err(Into::into)
     }

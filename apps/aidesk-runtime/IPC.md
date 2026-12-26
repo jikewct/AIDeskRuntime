@@ -56,7 +56,8 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `auth.restore` | `{}` | `{ "authenticated": true/false, "user": 用户资料或 null }` |
 | `auth.me` | `{}` | 经账号服务验证的当前用户资料 |
 | `auth.logout` | `{}` | `null`；撤销当前会话并清理本地凭据 |
-| `device.register` | `name` | 绑定或更新本机设备，返回设备资料 |
+| `device.register` | `name` | 无需登录，注册本机设备并获取设备码，不创建账号绑定 |
+| `device.bind` | `name` | 需要登录，绑定或更新当前账号的本机设备 |
 | `device.list` | `{}` | 当前账号完整设备列表，自动获取所有分页 |
 | `device.directory` | `{}` | `{ "user": 用户资料, "devices": 完整设备列表 }`，同一请求内读取，用于 lobby 账号设备目录 |
 | `device.get` | `device_code` | 设备资料 |
@@ -65,18 +66,18 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `device.heartbeat` | `device_code` | 使用本机身份签名发送一次心跳，返回设备资料 |
 | `device.heartbeat.status` | `{}` | 自动心跳的 `state`、`device_code`、`last_success_at`（Unix 秒或 null）、`error`（错误码或 null），无需登录 |
 
-`device.register` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
+`device.register` 和 `device.bind` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
 签名接口只允许 DeviceService 的设备挑战流程，不提供通用签名。
-除账号注册／登录、会话恢复／退出、本机身份、Runtime 信息和心跳诊断外，其余方法要求有效会话。
-`device.heartbeat` 只发送一次。拥有节点的 Runtime 在有效会话和本机绑定存在时，
-自动立即上报，成功后每 30 秒续期；未登录／未绑定时每 30 秒检查，
-临时错误按 5、10、20、40、60 秒退避重试，繁忙时 5 秒重试。
-自动调度随 host 停止而结束，附着大厅不另起任务。登录后首次发现本机未注册时自动注册并立即上报；
-已有绑定直接复用。注册历史按账号服务、账号和身份持久化，已知设备被解绑后不自动恢复，尚无状态事件订阅。
-`runtime.info` 的 `heartbeat` 字段也返回心跳诊断。状态包括 `starting`、`online`、
-`not_authenticated`、`not_bound`、`busy`、`retrying`、`error`、`stopped`。
+账号列表、详情、重命名、解绑和 `device.bind` 要求有效会话；设备注册、设备心跳和诊断不要求登录。
+`device.heartbeat` 只发送一次。拥有节点的 Runtime 启动后自动注册并立即发送设备心跳，
+成功后每 30 秒续期；临时错误按 5、10、20、40、60 秒退避重试，繁忙时 5 秒重试。
+自动调度随 host 停止而结束，附着大厅不另起任务。
+账号成员关系另行同步：登录后首次发现本机未绑定时自动绑定，已有绑定直接复用。
+绑定历史按账号服务、账号和身份持久化，已知设备被解绑后不自动恢复，可显式调用 `device.bind`。
+`runtime.info` 的 `heartbeat` 字段返回心跳诊断。正常状态包括 `starting`、`online`、
+`busy`、`retrying`、`error`、`stopped`，不再以账号登录或绑定状态决定设备在线状态。
 `online` 表示最近一次自动心跳成功，设备当前在线状态应以服务端设备列表为准。
-`last_success_at` 在临时失败时保留，在未登录／未绑定时清空。
+`device_code` 和 `last_success_at` 在临时失败时保留，退出登录或解绑不会清空它们。
 账号成员关系、重命名和解绑均不修改 rc 的控制授权、信任列表或现有远控会话。
 有效会话且本机已绑定时，完整设备目录会同步为 RcService 的临时账号成员识别集合，
 用于节点互认、路由和正常的控制确认；不创建免确认授权。未认证或本机未绑定时清除此集合。
@@ -87,7 +88,7 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 每个请求不接受自定义服务地址；先调用 `runtime.info` 核对连接到的 Runtime 配置。
 大厅附着到已有 host 时，IPC 的账号地址以 host 为准。
 
-会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号／设备操作
+会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号操作
 重新读取并验证共享会话，识别另一终端的登录、退出及过期／撤销；请求不返回 access token。
 本机身份与登录账号无关，退出或解绑不会删除私钥。
 

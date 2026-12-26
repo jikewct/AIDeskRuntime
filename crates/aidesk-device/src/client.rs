@@ -273,6 +273,74 @@ impl AuthClient {
         Ok(device)
     }
 
+    /// Obtain a stable code using only possession of the device key.
+    pub async fn enroll_device(
+        &self,
+        identity: &DeviceIdentity,
+        metadata: &DeviceMetadata,
+    ) -> Result<Device, Error> {
+        let challenge: Challenge = self
+            .send(
+                Method::POST,
+                "api/v1/devices/challenges",
+                Some(json!({"endpoint_id": identity.endpoint_id()})),
+                None,
+            )
+            .await?;
+        if challenge.expires_in == 0 {
+            return Err(Error::Protocol("challenge is already expired"));
+        }
+        let signature =
+            identity.sign_device_challenge(None, &challenge.challenge_id, &challenge.message)?;
+        let device: Device = self.send(
+            Method::POST, "api/v1/devices/register",
+            Some(json!({"challenge_id":challenge.challenge_id,"signature":signature,
+                "name":metadata.name,"platform":metadata.platform,"runtime_version":metadata.runtime_version})), None,
+        ).await?;
+        validate_device(&device)?;
+        if device.endpoint_id != identity.endpoint_id() {
+            return Err(Error::Protocol("registered device identity mismatch"));
+        }
+        Ok(device)
+    }
+
+    pub async fn device_heartbeat(
+        &self,
+        code: &str,
+        identity: &DeviceIdentity,
+    ) -> Result<Device, Error> {
+        validate_code(code)?;
+        let challenge: Challenge = self
+            .send(
+                Method::POST,
+                &format!("api/v1/devices/{code}/heartbeat/challenges"),
+                None,
+                None,
+            )
+            .await?;
+        if challenge.expires_in == 0 {
+            return Err(Error::Protocol("challenge is already expired"));
+        }
+        let signature = identity.sign_device_challenge(
+            Some(code),
+            &challenge.challenge_id,
+            &challenge.message,
+        )?;
+        let device: Device = self
+            .send(
+                Method::POST,
+                &format!("api/v1/devices/{code}/heartbeat"),
+                Some(json!({"challenge_id":challenge.challenge_id,"signature":signature})),
+                None,
+            )
+            .await?;
+        validate_device(&device)?;
+        if device.device_code != code || device.endpoint_id != identity.endpoint_id() {
+            return Err(Error::Protocol("heartbeat device identity mismatch"));
+        }
+        Ok(device)
+    }
+
     pub async fn list_devices_page(
         &self,
         session: &Session,

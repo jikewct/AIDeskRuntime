@@ -14,7 +14,8 @@ use sqlx::{MySql, Transaction};
 use crate::{AppState, authenticated_user, bearer, error::ApiError};
 
 const CHALLENGE_TTL: u32 = 300;
-pub(crate) const PRESENCE_COLUMNS: &str = "DATE_FORMAT(b.last_seen_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS last_seen_at, COALESCE(b.last_seen_at > TIMESTAMPADD(SECOND, -90, UTC_TIMESTAMP(6)) AND EXISTS (SELECT 1 FROM sessions ps JOIN users pu ON pu.id=ps.user_id WHERE ps.token_hash=b.heartbeat_session_hash AND ps.user_id=b.user_id AND ps.revoked_at IS NULL AND ps.expires_at > UTC_TIMESTAMP(6) AND pu.status='active'), 0) AS online";
+// Keep legacy account-scoped heartbeats working during a rolling upgrade.
+pub(crate) const PRESENCE_COLUMNS: &str = "DATE_FORMAT(GREATEST(COALESCE(d.last_seen_at, b.last_seen_at), COALESCE(b.last_seen_at, d.last_seen_at)), '%Y-%m-%dT%H:%i:%s.%fZ') AS last_seen_at, COALESCE(d.last_seen_at > TIMESTAMPADD(SECOND, -90, UTC_TIMESTAMP(6)), 0) OR COALESCE(b.last_seen_at > TIMESTAMPADD(SECOND, -90, UTC_TIMESTAMP(6)) AND EXISTS (SELECT 1 FROM sessions ps JOIN users pu ON pu.id=ps.user_id WHERE ps.token_hash=b.heartbeat_session_hash AND ps.user_id=b.user_id AND ps.revoked_at IS NULL AND ps.expires_at > UTC_TIMESTAMP(6) AND pu.status='active'), 0) AS online";
 fn columns() -> String {
     format!(
         "d.id, d.device_code, d.endpoint_id, d.name, d.platform, d.runtime_version, DATE_FORMAT(d.created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at, DATE_FORMAT(b.bound_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS bound_at, {PRESENCE_COLUMNS}"
@@ -86,7 +87,7 @@ struct DeviceRow {
     platform: String,
     runtime_version: String,
     created_at: String,
-    bound_at: String,
+    bound_at: Option<String>,
     last_seen_at: Option<String>,
     online: bool,
 }
@@ -100,7 +101,7 @@ struct Device {
     platform: String,
     runtime_version: String,
     created_at: String,
-    bound_at: String,
+    bound_at: Option<String>,
     last_seen_at: Option<String>,
     online: bool,
 }
@@ -168,12 +169,29 @@ fn message(challenge: &str, user: u64, endpoint: &str) -> String {
     format!("aidesk/device-registration/v1\n{challenge}\n{user}\n{endpoint}")
 }
 
+async fn optional_user(state: &AppState, headers: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        Ok(Some(authenticated_user(state, &bearer(headers)?).await?.id))
+    } else {
+        Ok(None)
+    }
+}
+
+// Device-only replies expose no account membership or binding metadata.
+async fn local_device(
+    transaction: &mut Transaction<'_, MySql>,
+    id: u64,
+) -> Result<Device, ApiError> {
+    Ok(sqlx::query_as::<_, DeviceRow>("SELECT id, device_code, endpoint_id, name, platform, runtime_version, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS created_at, NULL AS bound_at, DATE_FORMAT(last_seen_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS last_seen_at, COALESCE(last_seen_at > TIMESTAMPADD(SECOND, -90, UTC_TIMESTAMP(6)), 0) AS online FROM devices WHERE id=?")
+        .bind(id).fetch_one(&mut **transaction).await?.into())
+}
+
 async fn challenge(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Result<Json<ChallengeRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ChallengeResponse>), ApiError> {
-    let user = authenticated_user(&state, &bearer(&headers)?).await?;
+    let user = optional_user(&state, &headers).await?;
     let request = json(body)?;
     let endpoint = parse_hex::<32>(&request.endpoint_id)?;
     PublicKey::from_bytes(&endpoint)
@@ -181,10 +199,17 @@ async fn challenge(
     let mut random = [0u8; 32];
     getrandom::fill(&mut random).map_err(|_| ApiError::internal())?;
     let challenge_id = hex(&random);
-    let message = message(&challenge_id, user.id, &hex(&endpoint));
+    let message = match user {
+        Some(user) => message(&challenge_id, user, &hex(&endpoint)),
+        None => format!(
+            "aidesk/device-registration/v2\n{challenge_id}\n{}",
+            hex(&endpoint)
+        ),
+    };
     sqlx::query("INSERT INTO device_challenges (id, user_id, endpoint_id, message, expires_at) VALUES (?, ?, ?, ?, TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(6)))")
-        .bind(random.as_slice()).bind(user.id).bind(endpoint.as_slice()).bind(&message).bind(CHALLENGE_TTL)
+        .bind(random.as_slice()).bind(user).bind(endpoint.as_slice()).bind(&message).bind(CHALLENGE_TTL)
         .execute(&state.pool).await?;
+    cleanup_challenges(&state).await;
     Ok((
         StatusCode::CREATED,
         Json(ChallengeResponse {
@@ -209,7 +234,7 @@ async fn register(
     headers: HeaderMap,
     body: Result<Json<RegisterRequest>, JsonRejection>,
 ) -> Result<Json<Device>, ApiError> {
-    let user = authenticated_user(&state, &bearer(&headers)?).await?;
+    let user = optional_user(&state, &headers).await?;
     let request = json(body)?;
     let challenge_id = parse_hex::<32>(&request.challenge_id)?;
     let signature = Signature::from_bytes(&parse_hex::<64>(&request.signature)?);
@@ -224,8 +249,8 @@ async fn register(
     }
     let version = text(&request.runtime_version, 64)?;
     let mut transaction = state.pool.begin().await?;
-    let (endpoint, message): (Vec<u8>, String) = sqlx::query_as("SELECT endpoint_id, message FROM device_challenges WHERE id = ? AND user_id = ? AND purpose='registration' AND used_at IS NULL AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE")
-        .bind(challenge_id.as_slice()).bind(user.id).fetch_optional(&mut *transaction).await?
+    let (endpoint, message): (Vec<u8>, String) = sqlx::query_as("SELECT endpoint_id, message FROM device_challenges WHERE id = ? AND user_id <=> ? AND purpose='registration' AND used_at IS NULL AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE")
+        .bind(challenge_id.as_slice()).bind(user).fetch_optional(&mut *transaction).await?
         .ok_or_else(ApiError::invalid_challenge)?;
     let endpoint_array: [u8; 32] = endpoint
         .as_slice()
@@ -258,23 +283,27 @@ async fn register(
         }
     }
     let device_id = device_id.ok_or_else(ApiError::internal)?;
-    let owner: Option<u64> =
-        sqlx::query_scalar("SELECT user_id FROM user_devices WHERE device_id = ? FOR UPDATE")
-            .bind(device_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-    match owner {
-        Some(owner) if owner != user.id => return Err(ApiError::device_owned()),
-        Some(_) => {}
-        None => {
-            sqlx::query("INSERT INTO user_devices (device_id, user_id) VALUES (?, ?)")
+    if let Some(user) = user {
+        let owner: Option<u64> =
+            sqlx::query_scalar("SELECT user_id FROM user_devices WHERE device_id = ? FOR UPDATE")
                 .bind(device_id)
-                .bind(user.id)
-                .execute(&mut *transaction)
+                .fetch_optional(&mut *transaction)
                 .await?;
+        match owner {
+            Some(owner) if owner != user => return Err(ApiError::device_owned()),
+            Some(_) => {}
+            None => {
+                sqlx::query("INSERT INTO user_devices (device_id, user_id) VALUES (?, ?)")
+                    .bind(device_id)
+                    .bind(user)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
         }
     }
-    sqlx::query("UPDATE devices SET name = ?, platform = ?, runtime_version = ? WHERE id = ?")
+    // Anonymous re-enrollment must preserve an owner's chosen device name.
+    sqlx::query("UPDATE devices SET name = IF(? IS NULL, name, ?), platform = ?, runtime_version = ? WHERE id = ?")
+        .bind(user)
         .bind(name)
         .bind(platform)
         .bind(version)
@@ -285,7 +314,10 @@ async fn register(
         .bind(challenge_id.as_slice())
         .execute(&mut *transaction)
         .await?;
-    let device = owned_device(&mut transaction, device_id, user.id).await?;
+    let device = match user {
+        Some(user) => owned_device(&mut transaction, device_id, user).await?,
+        None => local_device(&mut transaction, device_id).await?,
+    };
     transaction.commit().await?;
     Ok(Json(device))
 }
@@ -397,6 +429,9 @@ async fn heartbeat_challenge(
     headers: HeaderMap,
     Path(device_code): Path<String>,
 ) -> Result<(StatusCode, Json<ChallengeResponse>), ApiError> {
+    if !headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return presence_challenge(state, device_code).await;
+    }
     let user = authenticated_user(&state, &bearer(&headers)?).await?;
     let mut transaction = state.pool.begin().await?;
     let id = lock_owned(&mut transaction, &device_code, user.id).await?;
@@ -442,6 +477,9 @@ async fn heartbeat(
     Path(device_code): Path<String>,
     body: Result<Json<HeartbeatRequest>, JsonRejection>,
 ) -> Result<Json<Device>, ApiError> {
+    if !headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return presence(state, device_code, json(body)?).await;
+    }
     let hash = bearer(&headers)?;
     let user = authenticated_user(&state, &hash).await?;
     let request = json(body)?;
@@ -470,6 +508,85 @@ async fn heartbeat(
         .execute(&mut *transaction)
         .await?;
     let device = owned_device(&mut transaction, id, user.id).await?;
+    transaction.commit().await?;
+    Ok(Json(device))
+}
+
+async fn cleanup_challenges(state: &AppState) {
+    if let Err(error) =
+        sqlx::query("DELETE FROM device_challenges WHERE expires_at < UTC_TIMESTAMP(6) LIMIT 100")
+            .execute(&state.pool)
+            .await
+    {
+        tracing::warn!(%error, "device challenge cleanup failed");
+    }
+}
+
+async fn presence_challenge(
+    state: AppState,
+    device_code: String,
+) -> Result<(StatusCode, Json<ChallengeResponse>), ApiError> {
+    code(&device_code)?;
+    let endpoint: Vec<u8> =
+        sqlx::query_scalar("SELECT endpoint_id FROM devices WHERE device_code=?")
+            .bind(&device_code)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(ApiError::device_not_found)?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| ApiError::internal())?;
+    let challenge_id = hex(&random);
+    let message = format!(
+        "aidesk/device-heartbeat/v2\n{challenge_id}\n{device_code}\n{}",
+        hex(&endpoint)
+    );
+    sqlx::query("INSERT INTO device_challenges (id,user_id,endpoint_id,message,purpose,expires_at) VALUES (?,NULL,?,?,'presence',TIMESTAMPADD(SECOND,60,UTC_TIMESTAMP(6)))")
+        .bind(random.as_slice()).bind(&endpoint).bind(&message).execute(&state.pool).await?;
+    cleanup_challenges(&state).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(ChallengeResponse {
+            challenge_id,
+            message,
+            expires_in: 60,
+        }),
+    ))
+}
+
+async fn presence(
+    state: AppState,
+    device_code: String,
+    request: HeartbeatRequest,
+) -> Result<Json<Device>, ApiError> {
+    code(&device_code)?;
+    let challenge_id = parse_hex::<32>(&request.challenge_id)?;
+    let signature = Signature::from_bytes(&parse_hex::<64>(&request.signature)?);
+    let mut transaction = state.pool.begin().await?;
+    let (id, endpoint): (u64, Vec<u8>) =
+        sqlx::query_as("SELECT id,endpoint_id FROM devices WHERE device_code=? FOR UPDATE")
+            .bind(&device_code)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(ApiError::device_not_found)?;
+    let message: String = sqlx::query_scalar("SELECT message FROM device_challenges WHERE id=? AND user_id IS NULL AND endpoint_id=? AND purpose='presence' AND used_at IS NULL AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE")
+        .bind(challenge_id.as_slice()).bind(&endpoint).fetch_optional(&mut *transaction).await?.ok_or_else(ApiError::invalid_challenge)?;
+    let bytes: [u8; 32] = endpoint
+        .as_slice()
+        .try_into()
+        .map_err(|_| ApiError::internal())?;
+    PublicKey::from_bytes(&bytes)
+        .map_err(|_| ApiError::internal())?
+        .verify(message.as_bytes(), &signature)
+        .map_err(|_| ApiError::invalid_proof())?;
+    sqlx::query("UPDATE devices SET last_seen_at=UTC_TIMESTAMP(6) WHERE id=?")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("UPDATE device_challenges SET used_at=UTC_TIMESTAMP(6) WHERE id=?")
+        .bind(challenge_id.as_slice())
+        .execute(&mut *transaction)
+        .await?;
+    let device = local_device(&mut transaction, id).await?;
     transaction.commit().await?;
     Ok(Json(device))
 }

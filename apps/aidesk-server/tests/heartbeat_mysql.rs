@@ -117,7 +117,7 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
             None
         )
         .await?
-        .0 == StatusCode::UNAUTHORIZED
+        .0 == StatusCode::CREATED
     );
     ensure!(
         request(

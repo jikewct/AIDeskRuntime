@@ -83,6 +83,9 @@ curl -X POST -H "Authorization: Bearer $AIDESK_ACCESS_TOKEN" \
 当前并发密码运算最多 4 个，尚未提供按 IP / 账号的持续请求限流；公网入口应配置访问限流。
 过期及撤销的会话保留在数据库中，后续可增加定期清理任务。
 
+设备注册和设备心跳无需登录，使用设备私钥挑战认证；账号绑定和管理另行使用账号会话。
+详见 [设备协议](DEVICES.md)。升级服务端会自动应用设备注册拆分 migration，需与新版 Runtime 配套使用。
+
 ## 测试
 
 ```bash
@@ -102,6 +105,8 @@ cargo test -p aidesk-server --test device_client_mysql --locked -- --ignored
 cargo test -p aidesk-server --test admin_mysql --locked -- --ignored
 # 设备心跳、重放和绑定生命周期
 cargo test -p aidesk-server --test heartbeat_mysql --locked -- --ignored
+# 未登录设备注册、心跳及账号绑定分离
+cargo test -p aidesk-server --test independent_devices_mysql --locked -- --ignored
 ```
 
 测试账号需要 CREATE/DROP DATABASE 权限。测试每次创建随机名称的 aidesk_test 数据库，

@@ -114,7 +114,7 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
             None
         )
         .await?
-        .0 == StatusCode::UNAUTHORIZED
+        .0 == StatusCode::BAD_REQUEST
     );
     ensure!(
         register(&app, &bob, proof.clone()).await?.0 == StatusCode::BAD_REQUEST,
