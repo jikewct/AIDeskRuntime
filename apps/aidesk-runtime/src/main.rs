@@ -56,6 +56,8 @@ enum Command {
     },
     /// Check the local Host over IPC without contacting the account server.
     HostStatus,
+    /// Read the last known node, account and heartbeat state.
+    Status,
     /// Stop the Host for this data directory and wait for IPC cleanup.
     HostStop,
     #[command(flatten)]
@@ -250,6 +252,7 @@ async fn run_account(cli: Cli) -> Result<()> {
             }
         }
         Command::Logout => host.logout().await,
+        Command::Status => print_json(host.status().await?),
         Command::HostStatus => print_json(host.info().await?),
         Command::Me => print_json(host.me().await?),
         Command::Devices => print_json(host.list_devices().await?),

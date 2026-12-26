@@ -5,7 +5,7 @@ use anyhow::Result;
 use std::sync::Arc;
 
 pub struct Host {
-    rc: RcService,
+    rc: Arc<RcService>,
     devices: Arc<DeviceApi>,
     ipc: crate::ipc::Server,
     heartbeat: crate::heartbeat::Heartbeat,
@@ -14,7 +14,7 @@ pub struct Host {
 
 impl Host {
     pub async fn start(service: aidesk_device::DeviceService, allowed: &[String]) -> Result<Self> {
-        let devices = Arc::new(DeviceApi::new(service));
+        let mut devices = DeviceApi::new(service);
         // Acquire the node identity lock before publishing the descriptor, so a
         // duplicate launch cannot overwrite another host's live IPC endpoint.
         let identity = devices.identity();
@@ -22,11 +22,13 @@ impl Host {
             key_path: identity.key_path.clone(),
             endpoint_id: identity.endpoint_id.clone(),
         };
-        let rc = RcService::start_with_allowed(&node_identity, allowed).await?;
+        let rc = Arc::new(RcService::start_with_allowed(&node_identity, allowed).await?);
+        devices.node = Arc::downgrade(&rc);
+        let devices = Arc::new(devices);
         devices.set_peer_sync(Some(rc.account_peer_sync()));
         let ipc = match crate::ipc::Server::start(
             rc.request_handler(),
-            &identity.key_path,
+            &node_identity.key_path,
             rc.endpoint_id(),
             devices.clone(),
         )

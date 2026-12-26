@@ -75,6 +75,10 @@ async fn cli_uses_host_configuration_and_shared_session_for_remote_targets() -> 
     };
     ensure!(read(&["host-status"])?["endpoint_id"] == host.endpoint_id());
     ensure!(read(&["me"])?["username"] == "alice");
+    let status = read(&["status"])?;
+    ensure!(status["node_running"] == true && status["endpoint_id"] == host.endpoint_id());
+    ensure!(status["version"] == env!("CARGO_PKG_VERSION"));
+    ensure!(status["user"]["username"] == "alice");
     ensure!(read(&["devices"])?[0]["is_current"] == true);
     ensure!(read(&["rename-device", "0123456789", "--name", "Renamed"])?["name"] == "Renamed");
     let denied = cli(&["exec", "0123456789", "hostname"])?;
@@ -83,6 +87,7 @@ async fn cli_uses_host_configuration_and_shared_session_for_remote_targets() -> 
             && String::from_utf8_lossy(&denied.stderr).contains("forbidden")
     );
     ensure!(cli(&["logout"])?.status.success());
+    ensure!(read(&["status"])?["user"].is_null());
     ensure!(store.load(client.server_origin())?.is_none());
     let logged_out = cli(&["shell", "0123456789"])?;
     ensure!(

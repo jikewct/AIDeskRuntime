@@ -12,6 +12,16 @@ use std::{
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub version: String,
+    pub endpoint_id: String,
+    pub device_code: Option<String>,
+    pub user: Option<User>,
+    pub heartbeat: crate::HeartbeatStatus,
+    pub node_running: bool,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub api_version: u32,
     pub runtime_version: String,
@@ -116,6 +126,11 @@ impl RuntimeClient {
     /// Ask the Host owner to shut down. The acknowledgement precedes cleanup.
     pub async fn request_stop(&self) -> Result<()> {
         self.request("runtime.stop", json!({})).await
+    }
+
+    /// Last known Host state. Does not revalidate the account or contact the network.
+    pub async fn status(&self) -> Result<RuntimeStatus> {
+        self.request("runtime.status", json!({})).await
     }
 
     pub async fn info(&self) -> Result<RuntimeInfo> {

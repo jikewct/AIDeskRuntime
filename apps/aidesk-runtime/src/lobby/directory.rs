@@ -52,7 +52,7 @@ impl Drop for Directory {
 async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
     let endpoint_id = &client.identity().endpoint_id;
     let result = client.directory().await;
-    let heartbeat = client.heartbeat_status().await?;
+    let heartbeat = client.status().await?.heartbeat;
     let local_code = heartbeat.device_code;
     let local_status = local_code
         .as_ref()

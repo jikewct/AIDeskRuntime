@@ -49,6 +49,7 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 
 | 方法 | params | result |
 | --- | --- | --- |
+| `runtime.status` | `{}` | 内存快照 `{ version, endpoint_id, device_code?, user?, heartbeat, node_running }`。版本为 Host 程序版本，未知设备码和用户为 null，不触发网络或读取凭据 |
 | `runtime.info` | `{}` | API 版本、Runtime 版本、账号服务 origin、endpoint ID、支持的方法列表 |
 | `runtime.stop` | `{}` | `null`，通知当前 Host 正常关闭，已受理的写入继续完成。仅在明确要求停止时调用 |
 | `device.identity` | `{}` | 本机 `endpoint_id`、`key_path`，不含私钥 |

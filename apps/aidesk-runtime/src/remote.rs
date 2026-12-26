@@ -27,7 +27,7 @@ impl Remote {
             );
             let target = runtime.block_on(async {
                 let client = RuntimeClient::connect(data_dir).await?;
-                let device = client.device(code).await?;
+                let device = client.remote().resolve(code).await?;
                 Ok::<_, anyhow::Error>((client, device))
             });
             drop(runtime);

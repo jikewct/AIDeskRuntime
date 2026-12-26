@@ -124,6 +124,8 @@ Windows 使用 [PowerShell 脚本](../../scripts/runtime.ps1)。
 
 ```bash
 adrt --data-dir "$HOME/.aidesk-test" host-status
+# 查询本机节点、账号、设备码与心跳的内存快照
+adrt --data-dir "$HOME/.aidesk-test" status
 adrt --data-dir "$HOME/.aidesk-test" host-stop
 ```
 
@@ -387,7 +389,7 @@ Host 独立刷新账号成员关系。恢复会话、重启和心跳均不会重
 网络、限流和服务端异常按 5、10、20、40、60 秒退避重试，后台遇到服务繁忙时 5 秒后重试。
 停止 host 会结束调度并等待已开始的上报完成；服务端在线状态在 90 秒窗口到期后自然失效。
 
-可通过 Runtime IPC 的 `device.heartbeat.status` 或 `runtime.info` 的 `heartbeat` 字段
+可通过 [Runtime 状态快照](doc/runtime-design.md#events) 或 Runtime IPC 的 `device.heartbeat.status` 或 `runtime.info` 的 `heartbeat` 字段
 查看调度状态、最近成功时间和错误摘要；大厅仍以服务端返回的账号在线状态为准。
 
 运行 `adrt heartbeat` 可立即发送一次本机心跳。

@@ -5,13 +5,19 @@ use protocol::{ApiError, METHODS, Operation, VERSION};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+struct Snapshot {
+    user: Option<aidesk_device::User>,
+    heartbeat: crate::HeartbeatStatus,
+}
+
 pub(crate) struct DeviceApi {
+    pub(crate) node: std::sync::Weak<aidesk_rc::RcService>,
     service: Mutex<DeviceService>,
     requests: Mutex<()>,
     pub(crate) stop_requested: tokio::sync::Notify,
     identity: LocalDeviceInfo,
     origin: String,
-    heartbeat: std::sync::RwLock<crate::heartbeat::Status>,
+    snapshot: std::sync::RwLock<Snapshot>,
     peer_sync: std::sync::RwLock<Option<aidesk_rc::AccountPeerSync>>,
 }
 
@@ -20,12 +26,19 @@ impl DeviceApi {
         let identity = service.local_device_info();
         let origin = service.server_origin().to_owned();
         Self {
+            node: Default::default(),
+            snapshot: std::sync::RwLock::new(Snapshot {
+                user: service.current_user().cloned(),
+                heartbeat: crate::HeartbeatStatus {
+                    device_code: service.local_device().map(|d| d.device_code.clone()),
+                    ..Default::default()
+                },
+            }),
             service: Mutex::new(service),
             requests: Mutex::new(()),
             stop_requested: tokio::sync::Notify::new(),
             identity,
             origin,
-            heartbeat: std::sync::RwLock::new(crate::heartbeat::Status::default()),
             peer_sync: std::sync::RwLock::new(None),
         }
     }
@@ -36,6 +49,17 @@ impl DeviceApi {
 
     async fn execute(&self, operation: Operation) -> std::result::Result<Value, ApiError> {
         match operation {
+            Operation::Status => {
+                let state = self.snapshot.read().unwrap();
+                return Ok(json!(crate::RuntimeStatus {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    endpoint_id: self.identity.endpoint_id.clone(),
+                    device_code: state.heartbeat.device_code.clone(),
+                    user: state.user.clone(),
+                    heartbeat: state.heartbeat.clone(),
+                    node_running: self.node.upgrade().is_some_and(|rc| !rc.is_closed()),
+                }));
+            }
             Operation::Info => {
                 return Ok(json!({
                     "api_version": VERSION, "runtime_version": env!("CARGO_PKG_VERSION"),
@@ -62,13 +86,15 @@ impl DeviceApi {
         match operation {
             Operation::DeviceCode => {
                 let code = service.get_device_code().await?;
-                self.heartbeat.write().unwrap().device_code = Some(code.clone());
+                self.snapshot.write().unwrap().heartbeat.device_code = Some(code.clone());
                 Ok(json!({"device_code": code}))
             }
             Operation::Heartbeat => Ok(json!(self.report_presence(&mut service).await?)),
             Operation::Register(p) => Ok(json!(service.register(&p.username, &p.password).await?)),
             _ => {
+                let may_enroll = matches!(operation, Operation::Login(_) | Operation::BindDevice);
                 let result = self.account_request(&mut service, operation).await;
+                self.update_account(&service, may_enroll);
                 if service.current_user().is_none()
                     || result
                         .as_ref()
@@ -94,8 +120,6 @@ impl DeviceApi {
                 self.sync_account_peers(&[])?;
             }
             let login = result?;
-            self.heartbeat.write().unwrap().device_code =
-                service.local_device().map(|d| d.device_code.clone());
             return Ok(json!({
                 "user": login.user,
                 "device_bound": login.binding.is_ok(),
@@ -142,11 +166,15 @@ impl DeviceApi {
     }
 
     pub(crate) fn heartbeat_status(&self) -> crate::heartbeat::Status {
-        self.heartbeat.read().unwrap().clone()
+        self.snapshot.read().unwrap().heartbeat.clone()
     }
 
     pub(crate) fn set_heartbeat_status(&self, status: crate::heartbeat::Status) {
-        *self.heartbeat.write().unwrap() = status;
+        let mut state = self.snapshot.write().unwrap();
+        state.heartbeat = crate::HeartbeatStatus {
+            device_code: state.heartbeat.device_code.clone().or(status.device_code),
+            ..status
+        };
     }
 
     /// Run one automatic heartbeat without accessing account storage.
@@ -164,9 +192,18 @@ impl DeviceApi {
         service: &mut DeviceService,
     ) -> std::result::Result<aidesk_device::Device, ApiError> {
         let result = service.heartbeat().await;
-        self.heartbeat.write().unwrap().device_code =
+        self.snapshot.write().unwrap().heartbeat.device_code =
             service.local_device().map(|d| d.device_code.clone());
         result.map_err(Into::into)
+    }
+
+    fn update_account(&self, service: &DeviceService, may_enroll: bool) {
+        let mut state = self.snapshot.write().unwrap();
+        state.user = service.current_user().cloned();
+        // Directory reads and session changes do not own the device identity.
+        if may_enroll {
+            state.heartbeat.device_code = service.local_device().map(|d| d.device_code.clone());
+        }
     }
 
     /// Revalidate remote-control membership even when the lobby is closed.
@@ -176,6 +213,7 @@ impl DeviceApi {
             Ok(Some(_)) => service.list_devices().await.ok(),
             _ => None,
         };
+        self.update_account(&service, false);
         let _ = self.sync_directory_peers(devices.as_deref().unwrap_or_default());
     }
 

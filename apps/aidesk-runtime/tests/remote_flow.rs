@@ -1,6 +1,7 @@
 mod common;
 use aidesk_device::LocalDeviceInfo;
-use aidesk_rc::{CopyOptions, ExecOptions};
+use aidesk_rc::CopyOptions;
+use aidesk_runtime::ExecOptions;
 use aidesk_runtime::{Host, RuntimeClient};
 use anyhow::{Context, Result, ensure};
 use rc_ident::conn_code::ConnCode;
@@ -67,13 +68,69 @@ async fn pair(controller: &LocalDeviceInfo, host: &LocalDeviceInfo) -> Result<()
     Ok(())
 }
 
+const CODE: &str = "0123456789";
+
+// Only the account directory is simulated. Both rc nodes and the command are real.
+async fn controller_with_target(
+    path: &std::path::Path,
+    target: &LocalDeviceInfo,
+) -> Result<(
+    aidesk_device::DeviceService,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+)> {
+    use aidesk_device::{
+        AuthClient, ClientConfig, DeviceService, MemorySessionStore, SessionStore,
+    };
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+    use std::{
+        sync::Arc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    fs::create_dir_all(path)?;
+    fs::write(
+        path.join("settings.txt"),
+        "public_relays=0\nlan_visible=0\n",
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = ClientConfig::new(format!("http://{}", listener.local_addr()?));
+    config.use_proxy_env = false;
+    let client = AuthClient::new(config)?;
+    let store = Arc::new(MemorySessionStore::default());
+    let user =
+        json!({"id":"1","username":"alice","role":"user","status":"active","created_at":"now"});
+    store.save(
+        client.server_origin(),
+        &serde_json::from_value(json!({
+            "user": user, "access_token":"a".repeat(64),
+            "expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600
+        }))?,
+    )?;
+    let device = json!({"id":"2","device_code":CODE,"name":"Target","platform":"linux",
+        "endpoint_id":target.endpoint_id,"runtime_version":"1","created_at":"now"});
+    let page = json!({"devices":[device],"next_cursor":null});
+    let app = Router::new()
+        .route("/api/v1/auth/me", get(move || async move { Json(user) }))
+        .route("/api/v1/devices", get(move || async move { Json(page) }))
+        .route(
+            "/api/v1/devices/0123456789",
+            get(move || async move { Json(device) }),
+        );
+    let http = tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((
+        DeviceService::with_data_dir(client, store, path).await?,
+        http,
+    ))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let controller_service = common::service(&dir.path().join("controller")).await?;
     let host_service = common::service(&dir.path().join("host")).await?;
-    let controller_id = controller_service.local_device_info();
     let host_id = host_service.local_device_info();
+    let (controller_service, http) =
+        controller_with_target(&dir.path().join("controller"), &host_id).await?;
+    let controller_id = controller_service.local_device_info();
     let controller = Host::start(controller_service, &[]).await?;
     let host = Host::start(
         host_service,
@@ -84,72 +141,104 @@ async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Res
     let checks = async {
         pair(&controller_id, &host_id).await?;
         let client = connect().await?;
-        let target = host.endpoint_id();
+        let remote = client.remote();
+        let target = remote.resolve(CODE).await?;
+        ensure!(target.endpoint_id == host.endpoint_id() && target.name == "Target");
         let command = if cfg!(windows) {
             "Write-Output aidesk-stdout; [Console]::Error.WriteLine('aidesk-stderr'); exit 7"
         } else {
             "echo aidesk-stdout; echo aidesk-stderr >&2; exit 7"
         };
-        let code = timeout(
+        let result = timeout(
             Duration::from_secs(20),
-            tokio::task::spawn_blocking(move || {
-                client.exec(
-                    &target,
-                    command,
-                    ExecOptions {
-                        json: true,
-                        ..Default::default()
-                    },
-                )
-            }),
+            remote.exec(CODE, command, Default::default()),
         )
-        .await???;
-        ensure!(code == 7, "remote exit code was not preserved");
+        .await??;
+        ensure!(result.exit_code == 7 && !result.timed_out && !result.truncated);
+        ensure!(result.stdout.trim() == "aidesk-stdout" && result.stderr.trim() == "aidesk-stderr");
+        let cli = std::process::Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+            .arg("--data-dir")
+            .arg(controller_id.key_path.parent().unwrap())
+            .args(["exec", CODE, "--json", command])
+            .output()?;
+        ensure!(
+            cli.status.code() == Some(7),
+            "{}",
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&cli.stdout)?;
+        ensure!(
+            json["exit_code"] == 7
+                && json["stdout"] == result.stdout
+                && json["stderr"] == result.stderr
+        );
+        // The CLI still accepts a script on stdin and streams raw output without JSON.
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+            .arg("--data-dir")
+            .arg(controller_id.key_path.parent().unwrap())
+            .args(["exec", CODE, "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(command.as_bytes())?;
+        let streamed = child.wait_with_output()?;
+        ensure!(
+            streamed.status.code() == Some(7),
+            "{}",
+            String::from_utf8_lossy(&streamed.stderr)
+        );
+        ensure!(streamed.stdout == result.stdout.as_bytes());
+        ensure!(String::from_utf8_lossy(&streamed.stderr).contains("aidesk-stderr"));
 
-        let client = connect().await?;
-        let target = host.endpoint_id();
+        let limited = remote
+            .exec(
+                CODE,
+                "echo abcdefghijklmnopqrstuvwxyz; exit 124",
+                ExecOptions {
+                    max_output: 10,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(limited.exit_code == 124 && !limited.timed_out && limited.truncated);
+        ensure!(
+            limited.stdout.starts_with("abcd")
+                && limited.stdout.contains("truncated")
+                && limited.stdout.trim().ends_with("xyz")
+        );
         let command = if cfg!(windows) {
             "Start-Sleep -Seconds 5"
         } else {
             "sleep 5"
         };
-        let code = timeout(
+        let result = timeout(
             Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || {
-                client.exec(
-                    &target,
-                    command,
-                    ExecOptions {
-                        timeout_secs: 1,
-                        json: true,
-                        ..Default::default()
-                    },
-                )
-            }),
-        )
-        .await???;
-        ensure!(code == 124, "remote timeout was not preserved");
-
-        ask(&host_id, &format!("auto\t{}\t0", controller.endpoint_id()))?;
-        let client = connect().await?;
-        let target = host.endpoint_id();
-        let denied = timeout(
-            Duration::from_secs(20),
-            tokio::task::spawn_blocking(move || {
-                // Desktop builds can ask for ordinary terminal consent. An
-                // elevated request must be refused without an auto-accept grant,
-                // so this check never depends on a human dismissing a popup.
-                client.exec(
-                    &target,
-                    "echo must-not-run",
-                    ExecOptions {
-                        admin: true,
-                        ..Default::default()
-                    },
-                )
-            }),
+            remote.exec(
+                CODE,
+                command,
+                ExecOptions {
+                    timeout_secs: 1,
+                    ..Default::default()
+                },
+            ),
         )
         .await??;
+        ensure!(result.exit_code == 124 && result.timed_out);
+        ask(&host_id, &format!("auto\t{}\t0", controller.endpoint_id()))?;
+        // Elevated requests must fail without a grant, without waiting for a desktop prompt.
+        let denied = timeout(
+            Duration::from_secs(20),
+            remote.exec(
+                CODE,
+                "echo must-not-run",
+                ExecOptions {
+                    admin: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await?;
         ensure!(
             denied.is_err(),
             "host accepted a command without auto-accept authorization"
@@ -158,6 +247,7 @@ async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Res
     }
     .await;
     tokio::join!(controller.stop(), host.stop());
+    http.abort();
     checks?;
     ensure!(
         !controller_id

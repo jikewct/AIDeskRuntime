@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub(crate) const VERSION: u32 = 1;
 pub(super) const METHODS: &[&str] = &[
     "runtime.info",
+    "runtime.status",
     "runtime.stop",
     "device.identity",
     "auth.register",
@@ -134,6 +135,7 @@ pub(super) struct Rename {
 
 pub(super) enum Operation {
     Info,
+    Status,
     Stop,
     Identity,
     Register(Credentials),
@@ -170,6 +172,10 @@ fn validate_code(code: &str) -> std::result::Result<(), ApiError> {
 impl Operation {
     fn parse(method: &str, value: Value) -> std::result::Result<Self, ApiError> {
         let op = match method {
+            "runtime.status" => {
+                let _: Empty = params(value)?;
+                Self::Status
+            }
             "runtime.info" => {
                 let _: Empty = params(value)?;
                 Self::Info

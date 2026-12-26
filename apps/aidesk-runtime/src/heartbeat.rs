@@ -55,13 +55,12 @@ impl Heartbeat {
                 let previous = devices.heartbeat_status();
                 let mut status = Status {
                     last_success_at: previous.last_success_at,
-                    device_code: previous.device_code,
+                    // The service updates the device code under its own lock.
                     ..Default::default()
                 };
                 let delay = match result {
-                    Ok(device) => {
+                    Ok(_) => {
                         status.state = "online".into();
-                        status.device_code = Some(device.device_code);
                         status.last_success_at = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .ok()

@@ -292,7 +292,18 @@ async fn typed_client_uses_host_account_and_configuration() -> Result<()> {
     ensure!(!client.restore().await?.authenticated);
     ensure!(client.register("alice", PASSWORD).await?.username == "alice");
     ensure!(client.get_device_code().await? == CODE);
+    ensure!(client.status().await?.user.is_none());
     ensure!(client.login("alice", PASSWORD).await?.device_bound);
+    let status = client.status().await?;
+    ensure!(status.user.unwrap().username == "alice");
+    ensure!(status.device_code.as_deref() == Some(CODE));
+    ensure!(status.heartbeat.device_code == status.device_code);
+    ensure!(!status.node_running);
+    let remote = client.remote();
+    ensure!(remote.resolve("123").await.is_err());
+    ensure!(remote.exec(CODE, " ", Default::default()).await.is_err());
+    let error = remote.resolve("9999999999").await.err().unwrap();
+    ensure!(error.downcast_ref::<crate::RemoteError>().unwrap().status == Some(403));
     ensure!(client.me().await?.username == "alice");
     ensure!(client.bind_device().await?.device_code == CODE);
     ensure!(client.list_devices().await?.len() == 2);
@@ -306,6 +317,7 @@ async fn typed_client_uses_host_account_and_configuration() -> Result<()> {
     ensure!(remote.code == "forbidden" && remote.status == Some(403));
     client.unbind_device(CODE).await?;
     client.logout().await?;
+    ensure!(client.status().await?.user.is_none());
     ensure!(f.store.load(&f.api.origin)?.is_none());
     ensure!(client.device(CODE).await.is_err());
     f.ipc.stop().await;
@@ -398,6 +410,9 @@ async fn rejects_bad_requests_and_observes_shared_logout_and_revocation() -> Res
     f.login().await?;
     let session = f.store.load(&f.api.origin)?.unwrap();
     f.store.clear(&f.api.origin)?; // Simulate another CLI logging out.
+    ensure!(f.call("runtime.status", json!({})).await?["result"]["user"]["username"] == "alice");
+    f.api.refresh_account_peers().await;
+    ensure!(f.call("runtime.status", json!({})).await?["result"]["user"].is_null());
     ensure!(f.call("device.list", json!({})).await?["error"]["code"] == "not_authenticated");
     f.store.save(&f.api.origin, &session)?; // Another CLI logs in again.
     ensure!(f.call("auth.restore", json!({})).await?["result"]["authenticated"] == true);
@@ -430,7 +445,14 @@ async fn concurrent_device_writes_are_rejected_and_shutdown_drains_accepted_writ
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), f.mock.entered.notified()).await?;
     ensure!(f.call("device.unbind", json!({"device_code":CODE})).await?["error"]["code"] == "busy");
-    // Neither local identity reads nor the existing rc channel waits for HTTP.
+    // Snapshot reads must finish while the HTTP write is still blocked.
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        f.call("runtime.status", json!({})),
+    )
+    .await??;
+    ensure!(status["result"]["user"]["username"] == "alice");
+    ensure!(status["result"]["device_code"] == CODE);
     ensure!(
         f.call("device.identity", json!({})).await?["result"]["endpoint_id"] == f.mock.endpoint
     );
