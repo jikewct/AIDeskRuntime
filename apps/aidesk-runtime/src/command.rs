@@ -1,3 +1,4 @@
+#[cfg(test)]
 use aidesk_device::LocalDeviceInfo;
 #[cfg(feature = "desktop")]
 use aidesk_rc::EmbeddedView;
@@ -18,13 +19,19 @@ impl CommandClient {
 
     #[cfg(feature = "desktop")]
     pub fn from_key(key: PathBuf) -> Result<Self> {
-        let identity = aidesk_device::DeviceIdentity::load(&key)?;
-        Self::new(&LocalDeviceInfo {
-            key_path: key,
-            endpoint_id: identity.endpoint_id(),
-        })
+        Ok(Self::from_runtime(
+            crate::runtime_client::RuntimeClient::from_key(key)?,
+        ))
     }
 
+    pub(crate) fn from_runtime(client: crate::runtime_client::RuntimeClient) -> Self {
+        Self {
+            key: client.identity().key_path.clone(),
+            ipc: client.transport(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn new(identity: &LocalDeviceInfo) -> Result<Self> {
         Ok(Self {
             key: identity.key_path.clone(),

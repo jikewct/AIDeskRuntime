@@ -100,7 +100,6 @@ dependencies = [
 name = "aidesk-rc"
 version = "0.1.0"
 dependencies = [
- "aidesk-device",
  "anyhow",
  "rc-ident",
  "rc-net",
@@ -109,6 +108,7 @@ dependencies = [
  "remote-control",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

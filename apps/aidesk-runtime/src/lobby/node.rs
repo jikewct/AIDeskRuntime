@@ -1,5 +1,6 @@
 use crate::device_api::DeviceApi;
 use crate::{host::Host, ipc};
+use aidesk_device::LocalDeviceInfo;
 use aidesk_rc::LobbyDirectory;
 use aidesk_rc::embedded::{self, LobbyOptions, NodeRequest};
 use anyhow::{Context, Result};
@@ -10,7 +11,8 @@ use std::sync::{Arc, Mutex};
 /// raise the existing window, even if that window owns the node.
 pub struct Lobby {
     runtime: Arc<tokio::runtime::Runtime>,
-    devices: Arc<DeviceApi>,
+    identity: LocalDeviceInfo,
+    devices: Option<Arc<DeviceApi>>,
     owned: Mutex<Option<Host>>,
     directory: Option<Arc<dyn Fn() -> LobbyDirectory + Send + Sync>>,
     refresh_directory: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -20,11 +22,28 @@ impl Lobby {
     pub fn new(runtime: Arc<tokio::runtime::Runtime>, devices: Arc<DeviceApi>) -> Self {
         Self {
             runtime,
-            devices,
+            identity: devices.identity().clone(),
+            devices: Some(devices),
             owned: Mutex::new(None),
             directory: None,
             refresh_directory: None,
         }
+    }
+
+    /// Attaching never creates another account service or owns the existing Host.
+    pub fn attached(runtime: Arc<tokio::runtime::Runtime>, identity: LocalDeviceInfo) -> Self {
+        Self {
+            runtime,
+            identity,
+            devices: None,
+            owned: Mutex::new(None),
+            directory: None,
+            refresh_directory: None,
+        }
+    }
+
+    pub fn identity(&self) -> &LocalDeviceInfo {
+        &self.identity
     }
 
     pub fn with_directory(
@@ -38,10 +57,7 @@ impl Lobby {
     }
 
     fn client(&self) -> Result<NodeRequest> {
-        let client = ipc::Client::load(
-            &self.devices.identity().key_path,
-            &self.devices.identity().endpoint_id,
-        )?;
+        let client = ipc::Client::load(&self.identity.key_path, &self.identity.endpoint_id)?;
         let request: NodeRequest = Arc::new(move |line| client.request(line));
         embedded::check_node(&request)?;
         Ok(request)
@@ -51,13 +67,16 @@ impl Lobby {
         if let Ok(client) = self.client() {
             eprintln!(
                 "AIDesk lobby attached to host: {}",
-                self.devices.identity().endpoint_id
+                self.identity.endpoint_id
             );
             return Ok(client);
         }
         // Node's identity lock arbitrates races and prevents replacing a live
         // host's IPC descriptor. A stale descriptor alone is not a live node.
-        match self.runtime.block_on(Host::start(self.devices.clone())) {
+        let devices = self.devices.as_ref().context(
+            "AIDesk host is no longer available; run adrt host with the same data directory",
+        )?;
+        match self.runtime.block_on(Host::start(devices.clone())) {
             Ok(service) => *self.owned.lock().unwrap() = Some(service),
             Err(error) => {
                 return self
@@ -67,10 +86,7 @@ impl Lobby {
             }
         }
         let request = self.client()?;
-        eprintln!(
-            "AIDesk lobby host ready: {}",
-            self.devices.identity().endpoint_id
-        );
+        eprintln!("AIDesk lobby host ready: {}", self.identity.endpoint_id);
         Ok(request)
     }
 
@@ -82,7 +98,7 @@ impl Lobby {
 
     /// Call once on the process main thread, outside a Tokio runtime.
     pub fn run(self) -> Result<()> {
-        let key = self.devices.identity().key_path.clone();
+        let key = self.identity.key_path.clone();
         let directory = self.directory.clone();
         let refresh_directory = self.refresh_directory.clone();
         let owner = Arc::new(self);
@@ -180,6 +196,36 @@ mod tests {
     }
 
     #[test]
+    fn lobby_preparation_attaches_without_constructing_a_second_account_service() -> Result<()> {
+        use clap::Parser;
+        let (dir, runtime, identity) = fixture()?;
+        let host = runtime.block_on(Host::start(
+            runtime.block_on(DeviceApi::for_test(&identity))?,
+        ))?;
+        let checks = (|| -> Result<()> {
+            let cli = crate::Cli::try_parse_from([
+                "adrt",
+                "--server",
+                "invalid-account-origin",
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+                "lobby",
+            ])?;
+            let lobby = crate::lobby::prepare(cli, runtime.clone())?;
+            anyhow::ensure!(lobby.devices.is_none());
+            anyhow::ensure!(lobby.identity() == &identity);
+            let request = lobby.connect()?;
+            anyhow::ensure!(request("peek")?.contains(&identity.endpoint_id));
+            lobby.stop();
+            anyhow::ensure!(!host.is_closed());
+            anyhow::ensure!(identity.key_path.with_file_name("node-ipc.json").exists());
+            Ok(())
+        })();
+        runtime.block_on(host.stop());
+        checks
+    }
+
+    #[test]
     fn lobby_attaches_to_existing_host_and_never_stops_it() -> Result<()> {
         let (_dir, runtime, identity) = fixture()?;
         let host_devices = runtime.block_on(DeviceApi::for_test(&identity))?;
@@ -193,7 +239,7 @@ mod tests {
         let checks = (|| -> Result<()> {
             let request = lobby.connect()?;
             anyhow::ensure!(lobby.owned.lock().unwrap().is_none());
-            anyhow::ensure!(lobby.devices.heartbeat_status().state == "stopped");
+            anyhow::ensure!(lobby.devices.as_ref().unwrap().heartbeat_status().state == "stopped");
             anyhow::ensure!(host_devices.heartbeat_status().state != "stopped");
             anyhow::ensure!(request("peek")?.contains(&identity.endpoint_id));
             lobby.stop();

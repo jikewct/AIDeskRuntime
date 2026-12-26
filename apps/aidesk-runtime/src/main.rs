@@ -1,4 +1,4 @@
-use aidesk_device::{AuthClient, ClientConfig, DeviceMetadata, DeviceService, KeyringSessionStore};
+use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use host::Host;
@@ -7,24 +7,28 @@ use std::{path::PathBuf, sync::Arc};
 mod command;
 mod copy;
 mod desktop;
+#[cfg(feature = "desktop")]
+mod desktop_bridge;
 mod device_api;
 mod heartbeat;
 mod host;
 mod ipc;
 mod lobby;
+mod runtime_client;
 mod terminal;
 mod view;
 
 #[derive(Parser)]
 #[command(about = "AIDesk device client and communication host")]
 struct Cli {
+    /// Account server for a new host/lobby. Business commands use the running Host's configuration.
     #[arg(
         long,
         env = "AIDESK_SERVER_URL",
         default_value = "http://127.0.0.1:8080"
     )]
     server: String,
-    /// Connect directly instead of using HTTP_PROXY / HTTPS_PROXY / ALL_PROXY.
+    /// Disable proxy environment variables when starting a host/lobby.
     #[arg(long, global = true)]
     no_proxy: bool,
     /// Local device data directory; defaults to ~/.aidesk.
@@ -120,6 +124,13 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "desktop")]
+    if matches!(
+        &cli.command,
+        Command::Lobby | Command::View(_) | Command::RcView { .. }
+    ) {
+        desktop_bridge::install()?;
+    }
+    #[cfg(feature = "desktop")]
     if let Some(result) = view::run_internal(&cli.command) {
         let code = match result {
             Ok(code) => code,
@@ -169,116 +180,100 @@ fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let mut config = ClientConfig::new(cli.server);
-    config.use_proxy_env = !cli.no_proxy;
-    let client = AuthClient::new(config)?;
-    if matches!(
-        &cli.command,
-        Command::RegisterAccount { .. } | Command::Login { .. }
-    ) {
-        eprintln!("Account server: {}", client.server_origin());
-    }
-    let mut service = match cli.data_dir {
-        Some(data_dir) => {
-            DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), data_dir)
-        }
-        None => DeviceService::new(client, Arc::new(KeyringSessionStore)),
-    };
-    let local_identity = service.prepare_local_identity().await?;
-    match cli.command {
-        Command::Identity => println!("{}", serde_json::to_string_pretty(&local_identity)?),
-        Command::Host { allow } => {
+    // Only bootstrap creates an account service or initializes an identity.
+    if matches!(&cli.command, Command::Host { .. } | Command::Identity) {
+        let mut config = ClientConfig::new(cli.server);
+        config.use_proxy_env = !cli.no_proxy;
+        let client = AuthClient::new(config)?;
+        let mut service = match cli.data_dir {
+            Some(data_dir) => {
+                DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), data_dir)
+            }
+            None => DeviceService::new(client, Arc::new(KeyringSessionStore)),
+        };
+        let identity = service.prepare_local_identity().await?;
+        if let Command::Host { allow } = cli.command {
             let shutdown = host_shutdown_signal()?;
-            let rc =
+            let host =
                 Host::start_with_allowed(Arc::new(device_api::DeviceApi::new(service)?), &allow)
                     .await?;
-            eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", rc.endpoint_id());
+            eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
             let result = shutdown.await;
-            rc.stop().await;
-            result?;
+            host.stop().await;
+            return result;
         }
-        Command::RegisterAccount { username } => {
+        println!("{}", serde_json::to_string_pretty(&identity)?);
+        return Ok(());
+    }
+
+    let host = runtime_client::RuntimeClient::connect(cli.data_dir.as_deref()).await?;
+    use serde_json::json;
+    let registering = matches!(&cli.command, Command::RegisterAccount { .. });
+    let output = match cli.command {
+        Command::RegisterAccount { username } | Command::Login { username } => {
+            eprintln!("Account server (Host): {}", host.server_origin());
             let password = rpassword::prompt_password("Account password (12-128 characters): ")?;
-            let user = service.register_account(&username, &password).await?;
-            println!("{}", serde_json::to_string_pretty(&user)?);
+            let method = if registering {
+                "auth.register"
+            } else {
+                "auth.login"
+            };
+            host.request(method, json!({"username": username, "password": password}))
+                .await?
         }
-        Command::Login { username } => {
-            let password = rpassword::prompt_password("Account password: ")?;
-            let user = service.login(&username, &password).await?;
-            println!("{}", serde_json::to_string_pretty(&user)?);
-        }
-        Command::Logout => service.logout().await?,
-        command => {
+        Command::Logout => host.request("auth.logout", json!({})).await?,
+        Command::Me => host.request("auth.me", json!({})).await?,
+        Command::Devices => host.request("device.list", json!({})).await?,
+        Command::RegisterDevice { name, platform } => {
             ensure!(
-                service.restore_session().await?,
-                "Login is required; run login first"
+                platform == std::env::consts::OS,
+                "device platform is determined by the Host; --platform must match the local platform"
             );
-            let output = match command {
-                Command::Me => serde_json::to_value(service.me().await?)?,
-                Command::Devices => serde_json::to_value(service.refresh_devices().await?)?,
-                Command::Heartbeat { device_code, once } => {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tokio::select! {
-                            _ = shutdown_signal() => break,
-                            _ = interval.tick() => {
-                                match service.heartbeat(&device_code).await {
-                                    Ok(device) => println!("{}", serde_json::to_string(&device)?),
-                                    Err(error) => {
-                                        let retry = matches!(&error, aidesk_device::Error::Transport(_) | aidesk_device::Error::Api { status: 429 | 500..=599, .. });
-                                        if once || !retry { return Err(error.into()); }
-                                        eprintln!("Heartbeat failed; retrying in 30 seconds: {error}");
-                                    }
-                                }
-                                if once { break; }
+            host.request("device.register", json!({"name":name}))
+                .await?
+        }
+        Command::ShowDevice { device_code } => {
+            host.request("device.get", json!({"device_code":device_code}))
+                .await?
+        }
+        Command::RenameDevice { device_code, name } => {
+            host.request(
+                "device.rename",
+                json!({"device_code":device_code,"name":name}),
+            )
+            .await?
+        }
+        Command::UnbindDevice { device_code } => {
+            host.request("device.unbind", json!({"device_code":device_code}))
+                .await?
+        }
+        Command::Heartbeat { device_code, once } => {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown_signal() => break,
+                    _ = interval.tick() => {
+                        match host.request("device.heartbeat", json!({"device_code":device_code})).await {
+                            Ok(device) => println!("{}", serde_json::to_string(&device)?),
+                            Err(error) => {
+                                let retry = error.downcast_ref::<runtime_client::RemoteError>().is_some_and(|error| matches!(error.code.as_str(), "network_error" | "rate_limited" | "server_error" | "busy"));
+                                if once || !retry { return Err(error); }
+                                eprintln!("Heartbeat failed; retrying in 30 seconds: {error}");
                             }
                         }
+                        if once { break; }
                     }
-                    serde_json::Value::Null
                 }
-                Command::RegisterDevice { name, platform } => {
-                    let metadata = DeviceMetadata {
-                        name,
-                        platform,
-                        runtime_version: env!("CARGO_PKG_VERSION").into(),
-                    };
-                    serde_json::to_value(service.register_local_device(&metadata).await?)?
-                }
-                Command::ShowDevice { device_code } => {
-                    serde_json::to_value(service.device(&device_code).await?)?
-                }
-                Command::RenameDevice { device_code, name } => {
-                    serde_json::to_value(service.rename_device(&device_code, &name).await?)?
-                }
-                Command::UnbindDevice { device_code } => {
-                    service.unbind_device(&device_code).await?;
-                    serde_json::Value::Null
-                }
-                Command::RegisterAccount { .. }
-                | Command::Login { .. }
-                | Command::Logout
-                | Command::Host { .. }
-                | Command::Exec(_)
-                | Command::Shell { .. }
-                | Command::Cp(_)
-                | Command::Desktop(_)
-                | Command::View(_)
-                | Command::Lobby
-                | Command::Identity => {
-                    unreachable!()
-                }
-                #[cfg(feature = "desktop")]
-                Command::RcView { .. } | Command::RcShell { .. } | Command::AudioAgent => {
-                    unreachable!()
-                }
-                #[cfg(all(feature = "desktop", target_os = "macos"))]
-                Command::PrivacyCover { .. } => unreachable!(),
-            };
-            if !output.is_null() {
-                println!("{}", serde_json::to_string_pretty(&output)?);
             }
+            serde_json::Value::Null
         }
+        _ => unreachable!(
+            "bootstrap, desktop and remote commands are dispatched before account requests"
+        ),
+    };
+    if !output.is_null() {
+        println!("{}", serde_json::to_string_pretty(&output)?);
     }
     Ok(())
 }

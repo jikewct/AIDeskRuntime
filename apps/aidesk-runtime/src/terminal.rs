@@ -1,9 +1,8 @@
 use crate::command::CommandClient;
-use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
 use aidesk_rc::{ExecOptions, ShellKind};
 use anyhow::{Result, bail, ensure};
 use clap::Args;
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use crate::{Cli, Command};
 
@@ -62,20 +61,13 @@ pub(crate) async fn prepare(cli: &Cli) -> Result<Prepared> {
         code.len() == 10 && code.bytes().all(|c| c.is_ascii_digit()),
         "device code must contain exactly 10 digits"
     );
-    let mut config = ClientConfig::new(&cli.server);
-    config.use_proxy_env = !cli.no_proxy;
-    let client = AuthClient::new(config)?;
-    let mut devices = match &cli.data_dir {
-        Some(path) => DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), path),
-        None => DeviceService::new(client, Arc::new(KeyringSessionStore)),
-    };
-    let identity = devices.prepare_local_identity().await?;
-    let client = tokio::task::spawn_blocking(move || CommandClient::new(&identity)).await??;
-    ensure!(
-        devices.restore_session().await?,
-        "Login is required; run login first"
-    );
-    let device = devices.device(code).await?;
+    let runtime = crate::runtime_client::RuntimeClient::connect(cli.data_dir.as_deref()).await?;
+    let device: aidesk_device::Device = serde_json::from_value(
+        runtime
+            .request("device.get", serde_json::json!({"device_code":code}))
+            .await?,
+    )?;
+    let client = CommandClient::from_runtime(runtime);
     Ok(Prepared {
         client,
         endpoint_id: device.endpoint_id,

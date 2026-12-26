@@ -1,8 +1,8 @@
 use aidesk_device::{Device, LocalDeviceInfo, User};
 use aidesk_rc::{LobbyDevice, LobbyDirectory};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::{Arc, RwLock};
 use tokio::{
     sync::Notify,
@@ -61,44 +61,31 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
     // Use the actual host's account service, including when attaching to a host
     // configured with a different account-server origin than the lobby CLI.
     let endpoint_id = identity.endpoint_id.clone();
-    let reply = tokio::task::spawn_blocking(move || {
-        let client = crate::ipc::Client::load(&identity.key_path, &identity.endpoint_id)?;
-        client.request(
-            &json!({
-                "version": crate::device_api::VERSION,
-                "id": "lobby-directory",
-                "method": "device.directory",
-                "params": {},
-            })
-            .to_string(),
-        )
+    let client = tokio::task::spawn_blocking(move || {
+        crate::runtime_client::RuntimeClient::from_key(identity.key_path)
     })
     .await??;
-    let reply: Value = serde_json::from_str(&reply)?;
-    ensure!(
-        reply["version"] == crate::device_api::VERSION && reply["id"] == "lobby-directory",
-        "invalid Runtime API response"
-    );
-    if let Some(error) = reply.get("error") {
-        return Ok(LobbyDirectory {
-            message: match error["code"].as_str() {
-                Some("not_authenticated") => {
-                    "尚未登录或会话已失效，请先运行 adrt login，再刷新账号设备"
+    let result = client.request("device.directory", json!({})).await;
+    let directory: AccountDirectory = match result {
+        Ok(value) => serde_json::from_value(value)?,
+        Err(error) => {
+            let Some(remote) = error.downcast_ref::<crate::runtime_client::RemoteError>() else {
+                return Err(error);
+            };
+            return Ok(LobbyDirectory {
+                message: match remote.code.as_str() {
+                    "not_authenticated" => {
+                        "尚未登录或会话已失效，请先运行 adrt login，再刷新账号设备"
+                    }
+                    "busy" => "账号服务正在处理其他请求，请稍后刷新",
+                    "method_not_found" => "当前 host 不支持账号设备目录，请更新并重启 host",
+                    _ => "账号设备刷新失败，请检查 Runtime 的账号服务地址和网络后重试",
                 }
-                Some("busy") => "账号服务正在处理其他请求，请稍后刷新",
-                Some("method_not_found") => "当前 host 不支持账号设备目录，请更新并重启 host",
-                _ => "账号设备刷新失败，请检查 Runtime 的账号服务地址和网络后重试",
-            }
-            .into(),
-            ..Default::default()
-        });
-    }
-    let directory: AccountDirectory = serde_json::from_value(
-        reply
-            .get("result")
-            .context("missing account directory")?
-            .clone(),
-    )?;
+                .into(),
+                ..Default::default()
+            });
+        }
+    };
     let username = directory.user.username;
     let local_code = directory
         .devices

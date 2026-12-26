@@ -1,6 +1,6 @@
 //! Runtime owns the local IPC transport and the node it serves.
 use crate::device_api::DeviceApi;
-use aidesk_rc::RcService;
+use aidesk_rc::{NodeIdentity, RcService};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -24,7 +24,11 @@ impl Host {
         // Acquire the node identity lock before publishing the descriptor, so a
         // duplicate launch cannot overwrite another host's live IPC endpoint.
         let identity = devices.identity();
-        let rc = RcService::start_with_allowed(identity, allowed).await?;
+        let node_identity = NodeIdentity {
+            key_path: identity.key_path.clone(),
+            endpoint_id: identity.endpoint_id.clone(),
+        };
+        let rc = RcService::start_with_allowed(&node_identity, allowed).await?;
         let ipc = match crate::ipc::Server::start(
             rc.request_handler(),
             &identity.key_path,

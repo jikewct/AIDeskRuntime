@@ -21,7 +21,7 @@ const FILE: &str = "node-ipc.json";
 pub(crate) const LIMIT: usize = 4 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(10);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Client {
     address: SocketAddr,
     token: [u8; 32],
@@ -156,14 +156,30 @@ impl Drop for Server {
 
 impl Client {
     pub(crate) fn load(key: &Path, endpoint_id: &str) -> Result<Self> {
+        let client = Self::discover(key)?;
+        ensure!(
+            client.endpoint_id == endpoint_id,
+            "local IPC identity mismatch"
+        );
+        Ok(client)
+    }
+
+    /// Discover an existing Host without opening or creating its private key.
+    pub(crate) fn discover(key: &Path) -> Result<Self> {
         let file = std::fs::File::open(key.with_file_name(FILE))
             .context("AIDesk host is not running; run adrt host with the same data directory")?;
         let client: Self = serde_json::from_reader(file.take(4096))?;
         ensure!(
-            client.address.ip().is_loopback() && client.endpoint_id == endpoint_id,
+            client.address.ip().is_loopback()
+                && client.endpoint_id.len() == 64
+                && client.endpoint_id.bytes().all(|b| b.is_ascii_hexdigit()),
             "local IPC identity mismatch"
         );
         Ok(client)
+    }
+
+    pub(crate) fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
     }
 
     pub(crate) fn request(&self, request: &str) -> Result<String> {

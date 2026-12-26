@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Public identity metadata for the local Runtime; contains no private key bytes.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalDeviceInfo {
     pub endpoint_id: String,
     pub key_path: std::path::PathBuf,

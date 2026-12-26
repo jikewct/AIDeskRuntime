@@ -242,6 +242,64 @@ impl Drop for Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_business_and_target_resolution_use_host_account_and_configuration() -> Result<()> {
+    use clap::Parser;
+    let f = Fixture::new().await?;
+    let client = crate::runtime_client::RuntimeClient::connect(Some(f.dir.path())).await?;
+    ensure!(client.server_origin() == f.api.origin);
+    ensure!(client.identity() == f.api.identity());
+    client
+        .request(
+            "auth.login",
+            json!({"username":"alice","password":PASSWORD}),
+        )
+        .await?;
+
+    // This origin is deliberately invalid: no business client may construct an
+    // AuthClient from it, or read a separate origin's credential store.
+    let cli = |args: &[&str]| -> Result<crate::Cli> {
+        let mut command = vec![
+            "adrt",
+            "--server",
+            "invalid-account-origin",
+            "--no-proxy",
+            "--data-dir",
+        ];
+        let data_dir = f.dir.path().to_str().unwrap();
+        command.push(data_dir);
+        command.extend_from_slice(args);
+        Ok(crate::Cli::try_parse_from(command)?)
+    };
+    crate::run(cli(&["me"])?).await?;
+    crate::run(cli(&["devices"])?).await?;
+    crate::run(cli(&["rename-device", CODE, "--name", "Renamed"])?).await?;
+    ensure!(f.mock.writes.load(Ordering::SeqCst) == 1);
+    let prepared = crate::terminal::prepare(&cli(&["exec", CODE, "hostname"])?).await?;
+    drop(prepared);
+    let error = client
+        .request("device.get", json!({"device_code":"9999999999"}))
+        .await
+        .unwrap_err();
+    ensure!(
+        error
+            .downcast_ref::<crate::runtime_client::RemoteError>()
+            .unwrap()
+            .code
+            == "forbidden"
+    );
+
+    crate::run(cli(&["logout"])?).await?;
+    ensure!(f.store.load(&f.api.origin)?.is_none());
+    ensure!(
+        crate::terminal::prepare(&cli(&["shell", CODE])?)
+            .await
+            .is_err()
+    );
+    f.ipc.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_and_device_methods_round_trip_through_authenticated_ipc() -> Result<()> {
     let f = Fixture::new().await?;
     let key = std::fs::read(&f.api.identity.key_path)?;

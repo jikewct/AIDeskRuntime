@@ -7,3 +7,6 @@ device.key
 node-ipc.json
 .device-key-*
 .orca
+*.log
+/Microsoft/
+windows-*

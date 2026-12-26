@@ -39,6 +39,41 @@ fn terminal_commands_report_input_and_missing_host_errors_without_login() -> Res
 }
 
 #[test]
+fn business_commands_require_host_without_initializing_identity_or_prompting_for_password()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data_dir = dir.path().join("not-created");
+    for arguments in [
+        vec!["login", "--username", "alice"],
+        vec!["register-account", "--username", "alice"],
+        vec!["logout"],
+        vec!["me"],
+        vec!["devices"],
+        vec!["show-device", "0123456789"],
+        vec!["rename-device", "0123456789", "--name", "New"],
+        vec!["unbind-device", "0123456789"],
+        vec!["register-device", "--name", "Local"],
+        vec!["heartbeat", "0123456789", "--once"],
+        vec!["exec", "0123456789", "hostname"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .args(arguments)
+            .output()?;
+        ensure!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        ensure!(error.contains("adrt host"), "{error}");
+        ensure!(!error.contains("Account password"));
+        ensure!(
+            !data_dir.exists(),
+            "business command created a local identity"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn viewer_reports_missing_build_or_host_and_keeps_internal_commands_hidden() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let binary = env!("CARGO_BIN_EXE_aidesk-runtime");

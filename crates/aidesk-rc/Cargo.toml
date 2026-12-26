@@ -8,8 +8,8 @@ publish.workspace = true
 desktop = ["remote-control/desktop"]
 
 [dependencies]
-aidesk-device.workspace = true
 anyhow = "1"
+zeroize = "1"
 remote-control = { path = "../../third_party/remote-control/apps/remote-control", default-features = false, features = ["embedded"] }
 rc-ident.workspace = true
 rc-net.workspace = true

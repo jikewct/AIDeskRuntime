@@ -2,7 +2,7 @@
 
 第三阶段提供账号 HTTP 客户端和 DeviceService，供 Runtime 及后续 UI 接入。
 DeviceService 拥有本机设备身份，负责初始化、持久化、公钥获取和签名，不依赖 aidesk-rc。
-第三方 remote-control 保持原样，后续 RcService 将使用这份身份启动通信节点。
+Runtime 将这份身份转换为 RcService 自己的 `NodeIdentity` 启动配置；DeviceService 与 RcService 互不依赖。
 
 | 接口 | 职责 |
 | --- | --- |
@@ -24,6 +24,9 @@ AuthClient 无全局会话状态；DeviceService 持有当前会话，修改状�
 
 ```bash
 export AIDESK_SERVER_URL='http://127.0.0.1:8080'
+# 先在独立终端运行并保持 host，再执行下面的账号设备命令
+cargo run -p aidesk-runtime --locked -- host
+# 另一个终端：
 cargo run -p aidesk-runtime --locked -- register-account --username alice
 cargo run -p aidesk-runtime --locked -- login --username alice
 cargo run -p aidesk-runtime --locked -- me
@@ -38,13 +41,17 @@ cargo run -p aidesk-runtime --locked -- logout
 
 注册账号不会自动登录。密码在终端隐藏输入；CLI 不输出 token。
 注册密码要求 12～128 个字符，最多 512 字节；客户端会在请求前检查用户名和密码格式，直接提示不符合的要求。
-`--server` 可以覆盖环境变量，默认 `http://127.0.0.1:8080`。
+启动 host／大厅时，`--server` 可以覆盖环境变量，默认 `http://127.0.0.1:8080`。
+账号设备 CLI 与远控设备码查询均走同一数据目录下的 Host API，使用 Host 的地址、代理和凭据，
+不再创建独立 DeviceService。Host 未启动时直接报错；`identity` 仍可独立离线运行。
 服务地址必须是 HTTP(S) origin，不支持路径前缀、URL 内嵌凭据或查询参数。
 环境变量只对当前终端及其子进程生效，新终端需重新设置，或每次显式传入 `--server`。
 登录和注册前会显示实际服务地址；若需绕过本机代理，使用 `--no-proxy`，例如：
 
 ```bash
-./target/debug/aidesk-runtime --server http://47.122.109.66:8080 --no-proxy login --username alice
+./target/debug/aidesk-runtime --server http://47.122.109.66:8080 --no-proxy host
+# 另一个终端
+./target/debug/aidesk-runtime login --username alice
 ```
 
 示例设备码需要替换为注册接口返回的实际数字码。

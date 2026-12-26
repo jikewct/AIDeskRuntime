@@ -1,12 +1,15 @@
 //! AIDesk's embedded remote-control node.
 
-use aidesk_device::{DeviceIdentity, LocalDeviceInfo};
 use anyhow::{Context, Result, ensure};
 use remote_control::{Node, NodeOptions};
+use std::{io::Read, path::PathBuf};
+use zeroize::Zeroizing;
 
 #[cfg(feature = "desktop")]
 pub use embedded::{LobbyDevice, LobbyDirectory};
 pub use remote_control::embedded;
+#[cfg(feature = "desktop")]
+pub use remote_control::embedded::desktop_bridge;
 mod terminal;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use remote_control::embedded::privacy_cover;
@@ -23,21 +26,37 @@ pub struct RcService {
     node: Node,
 }
 
+/// An existing node identity supplied by the owning application.
+/// RcService neither creates identities nor knows about account services.
+pub struct NodeIdentity {
+    pub key_path: PathBuf,
+    pub endpoint_id: String,
+}
+
 impl RcService {
-    /// Starts with an identity already prepared by DeviceService.
-    pub async fn start(identity: &LocalDeviceInfo) -> Result<Self> {
+    /// Starts with an identity already prepared by the owning application.
+    pub async fn start(identity: &NodeIdentity) -> Result<Self> {
         Self::start_with_allowed(identity, &[]).await
     }
 
     /// Explicitly trusted endpoint IDs are persisted by rc as auto-accept devices.
-    pub async fn start_with_allowed(
-        identity: &LocalDeviceInfo,
-        allowed: &[String],
-    ) -> Result<Self> {
+    pub async fn start_with_allowed(identity: &NodeIdentity, allowed: &[String]) -> Result<Self> {
         let key_path = identity.key_path.clone();
         // Node can create missing keys; AIDesk must only use the prepared identity.
         let endpoint_id = tokio::task::spawn_blocking(move || {
-            DeviceIdentity::load(key_path).map(|key| key.endpoint_id())
+            ensure!(
+                std::fs::symlink_metadata(&key_path)?.file_type().is_file(),
+                "node key must be a regular file"
+            );
+            let mut bytes = Zeroizing::new(Vec::with_capacity(33));
+            std::fs::File::open(key_path)?
+                .take(33)
+                .read_to_end(&mut bytes)?;
+            let key = Zeroizing::new(
+                <[u8; 32]>::try_from(bytes.as_slice())
+                    .context("node key must contain exactly 32 bytes")?,
+            );
+            Ok::<_, anyhow::Error>(rc_ident::SecretKey::from_bytes(&key).public().to_string())
         })
         .await
         .context("load node identity worker failed")??;
