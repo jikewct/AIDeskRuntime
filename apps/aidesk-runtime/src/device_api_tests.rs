@@ -37,6 +37,7 @@ struct Mock {
     second_account: Arc<AtomicBool>,
     unavailable: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
+    registrations: Arc<AtomicUsize>,
     slow: Arc<AtomicBool>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -77,6 +78,8 @@ async fn register_device(State(s): State<Mock>, Json(body): Json<Value>) -> Json
     assert_eq!(body["platform"], std::env::consts::OS);
     assert_eq!(body["runtime_version"], env!("CARGO_PKG_VERSION"));
     s.writes.fetch_add(1, Ordering::SeqCst);
+    s.registrations.fetch_add(1, Ordering::SeqCst);
+    s.bound.store(true, Ordering::SeqCst);
     Json(device(&s.endpoint, CODE))
 }
 
@@ -148,6 +151,7 @@ impl Fixture {
             second_account: Arc::new(AtomicBool::new(false)),
             unavailable: Arc::new(AtomicBool::new(false)),
             writes: Arc::new(AtomicUsize::new(0)),
+            registrations: Arc::new(AtomicUsize::new(0)),
             slow: Arc::new(AtomicBool::new(false)),
             entered: Arc::new(Notify::new()),
             release: Arc::new(Notify::new()),
@@ -476,5 +480,47 @@ async fn automatic_heartbeat_reloads_device_code_after_an_external_account_switc
     ensure!(device.device_code == "0000000003" && device.online);
     ensure!(f.api.service.lock().await.current_user().unwrap().username == "bob");
     ensure!(f.mock.writes.load(Ordering::SeqCst) == 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_start_registers_then_heartbeats_and_remembers_explicit_unbinding() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.mock.bound.store(false, Ordering::SeqCst);
+    ensure!(f.api.heartbeat_tick().await.unwrap_err().code == "not_authenticated");
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 0);
+    f.login().await?;
+    let device = f.api.heartbeat_tick().await.unwrap().unwrap();
+    ensure!(device.device_code == CODE && device.online);
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 1);
+    ensure!(
+        f.mock.writes.load(Ordering::SeqCst) == 2,
+        "registration must be followed by a heartbeat"
+    );
+    f.api.heartbeat_tick().await.unwrap();
+    ensure!(
+        f.mock.registrations.load(Ordering::SeqCst) == 1,
+        "existing bindings must not re-register"
+    );
+    f.mock.bound.store(false, Ordering::SeqCst);
+    ensure!(f.api.heartbeat_tick().await.unwrap().is_none());
+    // Recreating the service simulates a host restart with the same identity.
+    let mut config = ClientConfig::new(&f.api.origin);
+    config.use_proxy_env = false;
+    let mut service =
+        DeviceService::with_data_dir(AuthClient::new(config)?, f.store.clone(), f.dir.path());
+    service.prepare_local_identity().await?;
+    let restarted = DeviceApi::new(service)?;
+    ensure!(restarted.heartbeat_tick().await.unwrap().is_none());
+    ensure!(
+        f.mock.registrations.load(Ordering::SeqCst) == 1,
+        "restart must respect a removed binding"
+    );
+    let registration = f
+        .call("device.register", json!({"name":"Explicit rebind"}))
+        .await?;
+    ensure!(registration["result"]["device_code"] == CODE);
+    ensure!(restarted.heartbeat_tick().await.unwrap().unwrap().online);
+    ensure!(f.mock.registrations.load(Ordering::SeqCst) == 2);
     Ok(())
 }

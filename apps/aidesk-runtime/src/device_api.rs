@@ -390,7 +390,20 @@ impl DeviceApi {
         let mut service = self.service.try_lock().map_err(|_| {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
-        service.heartbeat_local_device().await.map_err(Into::into)
+        service
+            .heartbeat_local_device(&DeviceMetadata {
+                name: match std::env::consts::OS {
+                    "macos" => "Mac",
+                    "windows" => "Windows PC",
+                    "linux" => "Linux PC",
+                    _ => "AIDesk Device",
+                }
+                .into(),
+                platform: std::env::consts::OS.into(),
+                runtime_version: env!("CARGO_PKG_VERSION").into(),
+            })
+            .await
+            .map_err(Into::into)
     }
 
     #[cfg(test)]

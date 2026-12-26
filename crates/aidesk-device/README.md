@@ -53,8 +53,9 @@ Runtime 启动时调用 `prepare_local_identity()`，首次创建、以后加载
 默认使用当前用户主目录下 `~/.aidesk/device.key`，CLI 支持 `--data-dir` / AIDESK_DATA_DIR。
 库宿主可使用 `DeviceService::with_data_dir(client, store, path)` 指定目录，测试应使用临时目录。
 `register_local_device(&metadata)` 和 `heartbeat(code)` 都使用 Service 自己持有的身份，不再由调用方传入密钥。
-`heartbeat_local_device()` 重新读取共享会话、刷新账号设备并按本机 endpoint 匹配绑定后上报；
-未绑定返回 `None`，未登录返回 `NotAuthenticated`，不会隐式注册。定时调度由 Runtime Host 管理。
+`heartbeat_local_device(&metadata)` 重新读取共享会话、刷新账号设备并按本机 endpoint 匹配绑定后上报；
+首次未注册时自动注册并立即上报；已知设备被解绑后返回 `None`，未登录返回 `NotAuthenticated`。
+注册历史在数据目录中按服务地址、账号和身份隔离并持久化，重启不会恢复已知解绑。定时调度由 Runtime Host 管理。
 初始化采用临时文件完整写入后原子发布且不覆盖已有文件；并发启动复用同一密钥，损坏或不可读时不重建。
 身份不随账号、服务地址、退出和解绑变化；新目录代表新身份。
 注册和心跳先请求挑战，核对固定协议域、账号、公钥与挑战 ID 后签名，不上传私钥。

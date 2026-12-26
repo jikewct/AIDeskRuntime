@@ -60,6 +60,7 @@ struct AccountDirectory {
 async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
     // Use the actual host's account service, including when attaching to a host
     // configured with a different account-server origin than the lobby CLI.
+    let endpoint_id = identity.endpoint_id.clone();
     let reply = tokio::task::spawn_blocking(move || {
         let client = crate::ipc::Client::load(&identity.key_path, &identity.endpoint_id)?;
         client.request(
@@ -99,6 +100,12 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
             .clone(),
     )?;
     let username = directory.user.username;
+    let local_code = directory
+        .devices
+        .iter()
+        .find(|device| device.endpoint_id == endpoint_id)
+        .map(|device| format!("本机设备号 {}", device.device_code))
+        .unwrap_or_else(|| "本机未绑定".into());
     let devices = directory
         .devices
         .iter()
@@ -111,7 +118,10 @@ async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
         })
         .collect::<Vec<_>>();
     Ok(LobbyDirectory {
-        message: format!("账号 {username} · {} 台设备 · 每 15 秒刷新", devices.len()),
+        message: format!(
+            "账号 {username} · {local_code} · {} 台设备 · 每 15 秒刷新",
+            devices.len()
+        ),
         devices,
         refreshing: false,
     })
@@ -154,9 +164,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let origin = format!("http://{}", listener.local_addr()?);
         let user = json!({"id":"1","username":"alice","role":"user","status":"active","created_at":"2026-12-25T00:00:00Z"});
+        let mut config = ClientConfig::new(origin);
+        config.use_proxy_env = false;
+        let client = AuthClient::new(config)?;
+        let store = Arc::new(MemorySessionStore::default());
+        let dir = tempfile::tempdir()?;
+        let mut service = DeviceService::with_data_dir(client.clone(), store.clone(), dir.path());
+        let identity = service.prepare_local_identity().await?;
         let device = |id: u8| {
             json!({
-                "id":id.to_string(),"device_code":format!("{id:010}"),"endpoint_id":format!("{id:02x}").repeat(32),
+                "id":id.to_string(),"device_code":format!("{id:010}"),"endpoint_id":if id == 1 { identity.endpoint_id.clone() } else { format!("{id:02x}").repeat(32) },
                 "name":format!("Device {id}"),"platform":"macos","runtime_version":"0.1.0",
                 "created_at":"2026-12-25T00:00:00Z","bound_at":"2026-12-25T00:00:00Z","online":false,"last_seen_at":null
             })
@@ -199,17 +216,10 @@ mod tests {
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }
         });
-        let mut config = ClientConfig::new(origin);
-        config.use_proxy_env = false;
-        let client = AuthClient::new(config)?;
-        let store = Arc::new(MemorySessionStore::default());
         let session: Session = serde_json::from_value(
             json!({"user":user,"access_token":"a".repeat(64),"expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600}),
         )?;
         store.save(client.server_origin(), &session)?;
-        let dir = tempfile::tempdir()?;
-        let mut service = DeviceService::with_data_dir(client.clone(), store.clone(), dir.path());
-        let identity = service.prepare_local_identity().await?;
         let api = Arc::new(crate::device_api::DeviceApi::new(service)?);
         let ipc = crate::ipc::Server::start(
             Arc::new(|_| anyhow::bail!("unexpected rc request")),
@@ -223,6 +233,13 @@ mod tests {
         assert_eq!(state.read().unwrap().devices.len(), 2);
         assert_eq!(state.read().unwrap().devices[0].device_code, "0000000001");
         assert!(state.read().unwrap().message.contains("alice"));
+        assert!(
+            state
+                .read()
+                .unwrap()
+                .message
+                .contains("本机设备号 0000000001")
+        );
         update(&state, identity.clone()).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(state.read().unwrap().message.contains("adrt login"));
