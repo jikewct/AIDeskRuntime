@@ -1,19 +1,27 @@
 # Windows. Start the Host in its own console so it survives the lobby.
 param(
-    [Parameter(Mandatory, Position = 0)]
-    [Alias('data-dir')]
+    [Parameter(Position = 0)]
     [ValidateNotNullOrEmpty()]
-    [string]$DataDir,
-    [switch]$Stop
+    [string]$DataDir = (Join-Path $HOME '.aidesk'),
+    [Parameter(Position = 1)]
+    [ValidateSet('start', 'stop')]
+    [string]$Action = 'start'
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DataDir -in 'start', 'stop') {
+    if ($PSBoundParameters.ContainsKey('Action')) {
+        throw 'Usage: runtime.ps1 [directory] [start|stop]'
+    }
+    $Action = $DataDir
+    $DataDir = Join-Path $HOME '.aidesk'
+}
 $bin = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\debug\aidesk-runtime.exe'))
 $build = 'Build first: cargo build -p aidesk-runtime --features desktop --locked'
 if (!(Test-Path -LiteralPath $bin -PathType Leaf)) { throw $build }
 & $bin host-stop --help *> $null
 if ($LASTEXITCODE -ne 0) { throw $build }
-if (!$Stop) {
+if ($Action -eq 'start') {
     & $bin __rc-view --help *> $null
     if ($LASTEXITCODE -ne 0) { throw $build }
 }
@@ -31,7 +39,7 @@ try {
     $env:AIDESK_DATA_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
     $dir = $env:AIDESK_DATA_DIR.TrimEnd('\') + '\.'
     $lobbyArgs = '--data-dir "' + $dir + '" lobby'
-    if ($Stop) {
+    if ($Action -eq 'stop') {
         $session = (Get-Process -Id $PID).SessionId
         $windows = Get-CimInstance Win32_Process -Filter "Name = 'aidesk-runtime.exe' AND SessionId = $session"
         foreach ($window in $windows) {

@@ -2,13 +2,21 @@
 # macOS / Linux. The Host stays up when the lobby exits.
 set -euo pipefail
 
-action=start
-if [[ ${1:-} == stop || ${1:-} == start ]]; then action=$1; shift; fi
-if [[ ${1:-} == --data-dir ]]; then shift; fi
-if [[ $# != 1 || -z ${1:-} ]]; then
-    echo "Usage: $0 [start|stop] [--data-dir] <directory>" >&2
+usage() {
+    echo "Usage: $0 [directory] [start|stop]" >&2
     exit 2
-fi
+}
+
+(( $# <= 2 )) || usage
+dir="$HOME/.aidesk"
+action=start
+case ${1-} in
+    start|stop) (( $# == 1 )) || usage; action=$1 ;;
+    '') (( $# == 0 )) || usage ;;
+    -*) usage ;;
+    *) dir=$1; action=${2-start} ;;
+esac
+[[ $action == start || $action == stop ]] || usage
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bin="$root/target/debug/aidesk-runtime"
@@ -17,9 +25,9 @@ if ! "$bin" host-stop --help &>/dev/null || ( [[ $action == start ]] && ! "$bin"
     exit 1
 fi
 
-case $1 in
-    /*) export AIDESK_DATA_DIR="$1" ;;
-    *)  export AIDESK_DATA_DIR="$PWD/$1" ;;
+case $dir in
+    /*) export AIDESK_DATA_DIR="$dir" ;;
+    *)  export AIDESK_DATA_DIR="$PWD/$dir" ;;
 esac
 if [[ $action == stop && ! -e $AIDESK_DATA_DIR ]]; then exit 0; fi
 if [[ $action == start ]]; then mkdir -p "$AIDESK_DATA_DIR"; fi

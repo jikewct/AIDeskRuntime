@@ -96,19 +96,24 @@ adrt --data-dir /absolute/path/aidesk-data host
 
 先在仓库根目录执行 `cargo build -p aidesk-runtime --features desktop --locked`。脚本使用 `target/debug` 下的桌面版本。启动时先用 `host-status` 验证本地 IPC，已有 Host 则直接复用，否则先启动 Host，等它就绪后再启动大厅。账号服务离线不影响此检查。
 
-macOS 和 Linux 使用 [Bash 脚本](../../scripts/runtime.sh)，目录也可以直接作为第一个参数。
+两个脚本都使用 `runtime [目录] [start|stop]`，目录在前，操作在后。省略目录时使用 `~/.aidesk`，省略操作时执行 `start`。单独传入 `stop` 会停止默认目录的 Host 与大厅。
+
+macOS 和 Linux 使用 [Bash 脚本](../../scripts/runtime.sh)。
 
 ```bash
-./scripts/runtime.sh --data-dir "$HOME/.aidesk-test"
-# 在另一个终端停止这一组进程
-./scripts/runtime.sh stop "$HOME/.aidesk-test"
+./scripts/runtime.sh
+./scripts/runtime.sh stop
+./scripts/runtime.sh "$HOME/.aidesk-test" start
+./scripts/runtime.sh "$HOME/.aidesk-test" stop
 ```
 
 Windows 使用 [PowerShell 脚本](../../scripts/runtime.ps1)。
 
 ```powershell
-.\scripts\runtime.ps1 -DataDir "$HOME\.aidesk-test"
-.\scripts\runtime.ps1 -DataDir "$HOME\.aidesk-test" -Stop
+.\scripts\runtime.ps1
+.\scripts\runtime.ps1 stop
+.\scripts\runtime.ps1 "$HOME\.aidesk-test" start
+.\scripts\runtime.ps1 "$HOME\.aidesk-test" stop
 ```
 
 脚本沿用仓库 `adrt` 的直连配置，默认账号服务为 `http://47.122.109.66:8080`（明文 HTTP）。启动新 Host 前可用环境变量 `AIDESK_SERVER_URL` 指定其他地址。已运行的 Host 保持原配置。
