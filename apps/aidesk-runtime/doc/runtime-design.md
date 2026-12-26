@@ -6,9 +6,9 @@
 
 **Viewer 由发起操作的用户侧程序管理。** 目标解析、路由和会话证明使用 Host IPC，打开窗口和接收窗口事件留在当前桌面。优先复用已有进程，沿用各平台现有的窗口实现。首版按用户常驻，只有确需未登录开机在线时才引入系统服务与用户会话代理。
 
-**当前实现** 已完成手动启动和本轮步骤 1～3。运行 `adrt host` 后，用相同数据目录执行 `adrt status` 或 `adrt lobby`。主 UI 可通过 [RuntimeClient](../src/runtime_client.rs) 读取状态，通过 [RemoteService](../src/remote_service.rs) 解析设备和执行前台命令。继续轮询，订阅按后续需求评估。[实施进度与验收](#steps) 列出已实现和待实现的接口。
+**当前实现** 已完成手动启动和本轮步骤 1～7。运行 `adrt host` 后，用相同数据目录执行 `adrt status` 或 `adrt lobby`。主 UI 可通过 [RuntimeClient](../src/runtime_client.rs) 读取状态，通过 [RemoteService](../src/remote_service.rs) 按设备码执行命令、打开交互终端、传输文件、操作桌面和管理 Viewer。继续轮询，订阅按后续需求评估。[实施进度与验收](#steps) 列出各接口和验收项。
 
-下文保留基线分析和后续设计。下文「现有」指已经能调用的线协议或功能，「新增」指待实现的接口。Rust 方法名为建议写法，表格省略 `Result<T, RuntimeError>`。完整流程分为 [启动](#host)、[调用](#api)、[账号](#auth)、[设备](#device)、[心跳](#heartbeat)、[成员](#peers)、[远控](#remote)、[终端](#terminal)、[文件](#copy)、[桌面](#desktop)、[Viewer](#viewer)、[状态](#events) 和 [平台托管](#platform)。
+下文保留基线分析和后续设计。下文「现有」指已经能调用的线协议或功能，表格省略 `anyhow::Result` 外层，平台托管仍为后续设计。完整流程分为 [启动](#host)、[调用](#api)、[账号](#auth)、[设备](#device)、[心跳](#heartbeat)、[成员](#peers)、[远控](#remote)、[终端](#terminal)、[文件](#copy)、[桌面](#desktop)、[Viewer](#viewer)、[状态](#events) 和 [平台托管](#platform)。
 
 ## 第一阶段基线与改造方向
 
@@ -229,6 +229,8 @@ flowchart TD
 <a id="remote"></a>
 ## 7. 统一远控入口与授权
 
+[从连接 Host 到执行第一条命令](../README.md#remote-start) · [交互终端](../README.md#remote-shell) · [上传与下载](../README.md#remote-copy) · [窗口、截图与控件](../README.md#remote-desktop) · [Viewer 生命周期](../README.md#remote-viewer)
+
 `runtime.remote()` 返回借用当前客户端的 `RemoteService`，无需启动节点或新进程。每次业务调用都按当前账号查询设备。CLI 的 exec、shell、cp、desktop、view 共用同一解析方法。已有配对、直连和授权逻辑继续由 rc 负责。
 
 ```mermaid
@@ -292,7 +294,7 @@ flowchart TD
 
 结构化调用在阻塞线程运行 rc，直接读取协议帧，不接管进程标准流。参数、目标解析、连接和授权失败返回 `Err`。连接中断时命令可能已执行，不自动重试。调用方放弃等待不会取消远端命令。CLI 继续支持流式输出、管道、`--stdin`、`--file`、`--json`、`--detach`，默认不截断。两种入口共用 rc 执行逻辑。
 
-**步骤 4 计划** 将交互入口封装为 `remote.shell(device_code)`，复用用户当前终端，结束后返回退出码。窗口化终端和异步任务管理暂缓。
+`remote.shell(device_code).await` 要求标准输入和输出连接到当前终端。同一进程只允许一个 shell，正常结束返回退出码，断线返回错误。两条路径均回收读键线程并恢复终端模式。请等待调用结束，丢弃 future 不会取消阻塞线程。窗口化终端和异步任务管理暂缓。
 
 <a id="copy"></a>
 ## 9. 文件传输
@@ -312,10 +314,10 @@ flowchart LR
 | --- | --- | --- |
 | 现有 `cp` | `from, to, exclude[], max_size_mib=0, admin`，远端格式为 `设备码:路径` | 成功退出 0，出错返回失败 |
 | 内部 `parse_copy` | 上述参数 | `{ direction, device_code, local_path, remote_path, excludes, max_bytes, admin }` |
-| 计划 `remote.upload` | `device_code, local_path, remote_path, options` | `CopyResult { files, bytes, duration_ms }` |
-| 计划 `remote.download` | `device_code, remote_path, local_path, options` | 同上，选项含排除规则、大小限制与提权请求 |
+| `remote.upload` | `device_code, local_path, remote_path, options` | `CopyResult { files, bytes, duration_ms }` |
+| `remote.download` | `device_code, remote_path, local_path, options` | 同上，选项含排除规则、大小限制与提权请求 |
 
-CLI 在边界转换 MiB，保留 Windows 盘符。现有复制由调用进程操作本地文件。新接口先限定为同一用户上下文，路径须明确为绝对路径。若 Host 切换为系统服务，本地文件由用户侧 helper 打开，禁止让高权限服务代读任意路径。文件内容走 rc 数据通道。
+CLI 在边界转换 MiB，保留 Windows 盘符。现有复制由调用进程操作本地文件。Rust 接口在调用者的用户上下文操作本地文件。本地传 `AsRef<Path>`，远端传目标平台的绝对路径字符串，不带设备码前缀。`CopyOptions { excludes, max_bytes, admin }` 默认不限大小、无排除项、不提权。失败返回错误，已写入的文件可能保留。若 Host 切换为系统服务，本地文件由用户侧 helper 打开，禁止让高权限服务代读任意路径。文件内容走 rc 数据通道。
 
 <a id="desktop"></a>
 ## 10. 窗口、截图与桌面操作
@@ -333,13 +335,13 @@ flowchart TD
     G --> H
 ```
 
-下表是建议的结构化接口，复用 [DesktopCommand](../src/desktop.rs) 的参数。现有 `windows/shot/ui` 都返回 `Result<()>`，由 rc 输出文本、JSON 或文件。后续由 rc 将结构化数据直接返回给用户侧调用者。
+Rust 接口直接读取 rc 的元数据和图像帧。CLI 继续输出文本、JSON 或文件。`UiAction` 与 CLI 共用带类型的操作参数。
 
 | 新增方法 | 输入，均另含 `device_code` | 输出 |
 | --- | --- | --- |
-| `remote.windows` | `filter?, wait_secs=0` | `{ monitors[], windows[] }`，窗口含句柄、标题和边界 |
-| `remote.screenshot` | `hwnd?, monitor?, region?, max_width=1280, vdisplay, format?: jpg/png, quality=82` | `{ bytes: Vec<u8>, width, height, format }`，由用户侧保存到 `out` |
-| `remote.ui_action` | `action`，使用下表的带类型参数 | 查询返回受限控件树，动作返回 `()` |
+| `remote.windows` | `filter?, wait_secs=0` | `WindowList { monitors, windows }`，窗口含句柄、标题和边界 |
+| `remote.screenshot` | `ScreenshotOptions`，可指定 hwnd、monitor、region [x,y,w,h]、vdisplay、格式 jpg/png，默认宽度上限 1280、质量 82 | `{ bytes: Vec<u8>, width, height, format }`，由用户侧保存到 `out` |
+| `remote.ui_action` | `action`，使用下表的带类型参数 | 查询返回 `UiResult::Tree(Vec<UiNodeInfo>)`，动作返回 `UiResult::Done` |
 
 | action | 参数 |
 | --- | --- |
@@ -412,14 +414,16 @@ sequenceDiagram
     V-->>U: 清理完成后通知终态
 ```
 
-| 建议用户侧接口 | 输入 | 输出 |
+| desktop 构建的用户侧接口 | 输入 | 输出 |
 | --- | --- | --- |
 | `remote.open_view` | `device_code, options: ViewOptions` | `SessionHandle`，表示本地已受理，连接结果看事件 |
 | `handle.close()` | 无 | `()`，只请求结束该会话，资源释放后发终态 |
-| `on_session_event` | `{ local_id, target, phase }` | `()`，仅更新所属 UI |
+| `handle.on_session_event(callback).await` | `{ local_id, target, phase }` | `()`，仅更新所属 UI |
 | 现有直接 `view` | `device_code, view_only, addr[], no_public, display?, fps?, mbps?, seconds?` | 当前命令进程运行窗口，正常退出返回 0 |
 
-`SessionHandle` 是建议的用户侧封装。现有回调只有 target 和 phase，不能可靠区分同一目标的多个并发窗口。首版沿用大厅按目标管理主会话的方式，在本地建立关联。支持同目标多会话前，需让 rc 从会话创建到回调全程携带唯一 ID。状态包括 Connecting、Waiting、Connected、Paused、Closed、Failed、Cancelled。不能把已经发出关闭请求当作清理完成。
+`open_view` 在用户侧启动独立的桌面版 `aidesk-runtime __rc-view`，每个进程拥有自己的 GUI 主线程。默认查找调用程序同目录下的二进制，可用 `ViewOptions.executable` 指定绝对路径。直接 `view` 和大厅继续沿用上面的调用流程。Host 不启动窗口。
+
+同一调用进程每个目标只允许一个受管窗口。用 `handle.next_event().await` 逐条读取，或用 `on_session_event` 在调用任务中分发。事件含 local_id、target 和 phase。状态包括 Connecting、Waiting、Connected、Paused、Closed、Failed、Cancelled。关闭请求可重复发送，丢弃句柄也会请求关闭。子进程通过 stdin 管道关闭检测父进程退出；等待清理超时后强制结束。回收后释放目标并发限制并发送唯一终态。
 
 新 AIDesk UI 若能直接集成 rc 且 GUI 事件循环兼容，优先在本进程打开。若是无法直接嵌入原生窗口的前端，使用用户侧原生适配器或现有 Viewer 子进程。Windows 分屏副窗仍可能启动子进程。不要仅为减少进程数强行合并不同的 GUI 事件循环。
 
@@ -551,7 +555,8 @@ apps/aidesk-runtime/
     heartbeat.rs       周期、退避和诊断
     ipc.rs             发现、认证、帧和 rc 白名单
     runtime_client.rs  方法调用、响应校验、状态快照
-    remote_service.rs  设备码解析与结构化命令执行
+    remote_service.rs  设备码解析、前台命令和交互终端
+    remote_service/    transfer.rs、gui.rs、viewer.rs
     remote.rs          CLI 远控命令分派
     command.rs         RuntimeClient 的 rc 适配方法
     main.rs            命令解析、启动与退出码
@@ -585,10 +590,10 @@ apps/aidesk-runtime/
 | 1. [状态快照](#events) | 已实现 | 登录、退出、外部凭据变化、心跳和节点状态一致，慢请求期间可查询 |
 | 2. [RemoteService](#remote) | 已实现 | 五类 CLI 共用设备码解析，拒绝越权目标，不缓存授权 |
 | 3. [前台 exec](#terminal) | 已实现 | 双节点实测输出分流、非零退出、超时、截断、撤权和 CLI JSON |
-| 4. [shell](#terminal) | 待实现 | 复用本地终端，退出、断线后恢复终端状态 |
-| 5. [上传与下载](#copy) | 待实现 | 验证目录、二进制内容、大小限制和失败报告 |
-| 6. [桌面操作](#desktop) | 待实现 | 返回窗口列表、截图字节和控件结果，操作失败不重放 |
-| 7. [Viewer](#viewer) | 待实现 | 用户侧打开、关闭及回收窗口，Host 不创建 Viewer |
+| 4. [shell](#terminal) | 已实现 | 复用本地终端，退出、断线后恢复终端状态 |
+| 5. [上传与下载](#copy) | 已实现 | 验证目录、二进制内容、大小限制和失败报告 |
+| 6. [桌面操作](#desktop) | 已实现 | 返回窗口列表、截图字节和控件结果，操作失败不重放 |
+| 7. [Viewer](#viewer) | 已实现 | 用户侧打开、关闭及回收窗口，Host 不创建 Viewer |
 
 平台托管与系统服务按第 13 节独立评估，不作为以上步骤的前置条件。
 

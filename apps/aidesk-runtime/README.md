@@ -176,6 +176,208 @@ Runtime 将已验证的同账号成员同步到 RcService 的内存识别集合�
 LAN 发现保持关闭；插件、驱动、系统服务、自启动、rc 更新及 rc 专用网络修复入口暂不接入。
 平台权限和远程桌面要求与下文的 `view` 相同，接收桌面操作的节点需启用 `desktop`。
 
+<a id="rust-remote"></a>
+## Rust 远控接口
+
+从 `RuntimeClient::connect` 连接本机 Host，再用 `client.remote()` 按设备码操作目标。下表中的方法都需要 `.await`，返回值省略了外层 `anyhow::Result`。
+
+| 任务 | 调用 | 成功返回 |
+| --- | --- | --- |
+| [查询目标](#remote-start) | `remote.resolve(code)` | `RemoteTarget`，含设备码、名称和 endpoint ID |
+| [执行命令](#remote-start) | `remote.exec(code, command, options)` | `ExecResult`，含退出码、输出和超时标记 |
+| [交互终端](#remote-shell) | `remote.shell(code)` | `i32` 退出码 |
+| [上传](#remote-copy) | `remote.upload(code, local, remote_path, options)` | `CopyResult` |
+| [下载](#remote-copy) | `remote.download(code, remote_path, local, options)` | `CopyResult` |
+| [枚举窗口](#remote-desktop) | `remote.windows(code, filter, wait_secs)` | `WindowList` |
+| [截图](#remote-desktop) | `remote.screenshot(code, options)` | `Screenshot`，含编码后的图片字节 |
+| [查询或操作控件](#remote-desktop) | `remote.ui_action(code, action)` | `UiResult::Tree(nodes)` 或 `UiResult::Done` |
+| [打开查看器](#remote-viewer) | `remote.open_view(code, options)` | `SessionHandle`，限 `desktop` 构建 |
+
+<a id="remote-start"></a>
+### 连接并执行第一条命令
+
+1. 在控制端运行 `adrt identity`，记下完整的 `endpoint_id`。在被控端用 `adrt host --allow <控制端的 endpoint_id>` 授权该控制端。需要截图、控件操作或远程桌面时，被控端要运行桌面版 Host。
+2. 在控制端运行 `adrt host` 并保持运行。在另一个终端用 `adrt login --username <用户名>` 登录，运行 `adrt devices` 找到已绑定的目标设备。两端使用同一账号服务。设备码用十位字符串表示，保留前导零。
+3. 在调用项目的 `Cargo.toml` 中加入依赖。以下路径假设调用项目和 `aidesk-runtime` 同在 `apps/` 下。只在使用 Viewer 时需要给调用方启用 `desktop`。
+
+```toml
+[dependencies]
+aidesk-runtime = { path = "../aidesk-runtime", features = ["desktop"] }
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+```
+
+将以下内容放入 `src/main.rs`，替换设备码后运行 `cargo run`。如果 Host 用 `--data-dir` 指定了目录，将 `None` 换成 `Some(std::path::Path::new("实际目录"))`。
+
+```rust
+use aidesk_runtime::{ExecOptions, RuntimeClient};
+use anyhow::{Result, ensure};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = RuntimeClient::connect(None).await?;
+    let status = client.status().await?;
+    ensure!(status.node_running, "本机节点未运行");
+    ensure!(status.user.is_some(), "请在控制端登录");
+
+    let code = "0123456789";
+    let remote = client.remote();
+    let result = remote.exec(code, "hostname", ExecOptions {
+        timeout_secs: 10,
+        ..Default::default()
+    }).await?;
+    print!("{}", result.stdout);
+    eprint!("{}", result.stderr);
+    ensure!(!result.timed_out, "远端命令超时");
+    ensure!(result.exit_code == 0, "远端退出码 {}", result.exit_code);
+    Ok(())
+}
+```
+
+只查询目标时用 `let target = remote.resolve(code).await?;`。其他方法会自行解析一次设备码并由对端授权，无需预先调用 `resolve`。命令非零退出和超时仍会返回 `ExecResult`。可用 `result.truncated` 判断输出是否被截断，默认 stdout 和 stderr 各保留最多 1 MiB。
+
+下面各段是独立的辅助函数。将所需函数放在 `main` 外，按示例说明在 `main` 的 `Ok(())` 前调用。
+
+<a id="remote-shell"></a>
+### 第 4 步 · 交互终端
+
+在当前终端调用 `interactive(&client, code).await?;`。标准输入和输出都必须连接终端，同一进程同时只能打开一个交互 shell。
+
+```rust
+async fn interactive(client: &RuntimeClient, code: &str) -> Result<()> {
+    let exit_code = client.remote().shell(code).await?;
+    println!("远端 shell 退出码 {exit_code}");
+    Ok(())
+}
+```
+
+输入 `exit` 后返回退出码。断线时返回错误，两种情况都会恢复终端模式。应等待调用结束，丢弃 future 不会终止后台的阻塞调用。
+
+<a id="remote-copy"></a>
+### 第 5 步 · 上传与下载
+
+在当前目录准备 `report.txt`。目标是 Windows 时调用 `copy_report(&client, code, r"C:\Temp\report.txt").await?;`，Linux 或 macOS 可用 `copy_report(&client, code, "/tmp/report.txt").await?;`。请选用可写的目标目录，已有同名文件会被覆盖。
+
+```rust
+async fn copy_report(client: &RuntimeClient, code: &str, remote_path: &str) -> Result<()> {
+    use aidesk_runtime::CopyOptions;
+
+    let remote = client.remote();
+    let dir = std::env::current_dir()?;
+    let options = CopyOptions {
+        excludes: vec!["*.tmp".into()],
+        max_bytes: 20 * 1024 * 1024,
+        admin: false,
+    };
+    let up = remote.upload(code, dir.join("report.txt"), remote_path, options.clone()).await?;
+    println!("上传 {} 个文件，{} 字节，耗时 {} ms", up.files, up.bytes, up.duration_ms);
+
+    let down = remote.download(code, remote_path, dir.join("returned.txt"), options).await?;
+    println!("下载 {} 个文件，{} 字节，耗时 {} ms", down.files, down.bytes, down.duration_ms);
+    Ok(())
+}
+```
+
+两个方向都是源路径在前、目标路径在后。两端均需绝对路径，Rust 的远端路径不加 CLI 的 `设备码:` 前缀。目录递归复制，`max_bytes` 限制本次传输总字节数，0 表示不限。超限、源文件缺失或权限不足会返回错误，已写入的文件可能保留。
+
+<a id="remote-desktop"></a>
+### 第 6 步 · 枚举窗口、截图和操作控件
+
+调用 `inspect_window(&client, code, "记事本").await?;`，把筛选词替换成目标窗口标题或应用名的一部分。示例只在匹配到一个窗口时继续，避免选错窗口。`windows(code, None, 0.0)` 会立即列出所有可见窗口和显示器。
+
+```rust
+async fn inspect_window(client: &RuntimeClient, code: &str, filter: &str) -> Result<()> {
+    use aidesk_runtime::{ScreenshotOptions, UiAction, UiResult};
+
+    let remote = client.remote();
+    let list = remote.windows(code, Some(filter), 2.0).await?;
+    for window in &list.windows {
+        println!("{} {}", window.hwnd, window.title);
+    }
+    ensure!(list.windows.len() == 1, "请调整筛选词，确保只匹配一个窗口");
+    let hwnd = Some(list.windows[0].hwnd);
+    let shot = remote.screenshot(code, ScreenshotOptions {
+        hwnd,
+        format: Some("png".into()),
+        ..Default::default()
+    }).await?;
+    let path = format!("window.{}", shot.format);
+    std::fs::write(&path, &shot.bytes)?;
+    println!("已保存 {path}，{} × {}", shot.width, shot.height);
+
+    if let UiResult::Tree(nodes) = remote.ui_action(code, UiAction::tree(hwnd)).await? {
+        for node in nodes {
+            println!("{} {} {}", node.control_type, node.name, node.auto_id);
+        }
+    }
+    Ok(())
+}
+```
+
+截图也可指定 `monitor: Some(0)` 或 `region: Some([x, y, width, height])`，默认最大宽度为 1280，格式为 JPG，质量为 82。`UiAction::tree` 默认最多遍历 6 层、120 个节点。
+
+确认上一步返回的窗口句柄和控件 `auto_id` 后，可调用 `invoke_control(&client, code, hwnd, "实际控件 ID").await?;`。这里的 `hwnd` 是 `u64`。窗口重开后应重新枚举。
+
+```rust
+async fn invoke_control(client: &RuntimeClient, code: &str, hwnd: u64, id: &str) -> Result<()> {
+    use aidesk_runtime::{UiAction, UiResult};
+
+    ensure!(!id.is_empty(), "请选择有 auto_id 的控件");
+    let action = UiAction::Invoke {
+        hwnd,
+        auto_id: id.into(),
+        name: String::new(),
+        control_type: String::new(),
+    };
+    let result = client.remote().ui_action(code, action).await?;
+    ensure!(matches!(result, UiResult::Done), "未收到操作完成响应");
+    Ok(())
+}
+```
+
+其他动作包括 `SetValue`、`Click`、`Type`、`Key`、`Scroll` 和 `Focus`，具体字段见 [UiAction](src/remote_service/gui.rs)。如果连接在操作后中断，对端可能已经执行，先查询界面状态再决定是否重试。
+
+<a id="remote-viewer"></a>
+### 第 7 步 · 打开、观察和关闭 Viewer
+
+先在仓库根目录运行 `cargo build -p aidesk-runtime --features desktop --locked`。调用 `preview(&client, code).await?;` 会打开只读窗口，15 秒后请求关闭。默认从调用程序所在目录查找 `aidesk-runtime`（Windows 为 `aidesk-runtime.exe`）。如果两者位于不同目录，在 `ViewOptions` 中设置 `executable: Some(桌面版可执行文件的绝对路径.into())`。
+
+```rust
+async fn preview(client: &RuntimeClient, code: &str) -> Result<()> {
+    use aidesk_runtime::{SessionPhase, ViewOptions};
+    use tokio::time::{Duration, sleep};
+
+    let mut handle = client.remote().open_view(code, ViewOptions {
+        view_only: true,
+        ..Default::default()
+    }).await?;
+    let timer = sleep(Duration::from_secs(15));
+    tokio::pin!(timer);
+    let mut closing = false;
+    loop {
+        tokio::select! {
+            _ = &mut timer, if !closing => {
+                handle.close();
+                closing = true;
+            }
+            event = handle.next_event() => {
+                let event = event.ok_or_else(|| anyhow::anyhow!("未收到 Viewer 终态"))?;
+                println!("会话 {} 目标 {} {:?}", event.local_id, event.target, event.phase);
+                match event.phase {
+                    SessionPhase::Closed | SessionPhase::Cancelled => return Ok(()),
+                    SessionPhase::Failed => anyhow::bail!("Viewer 启动或连接失败"),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+```
+
+`open_view` 返回句柄表示本地已受理，收到 `Connected` 才表示已连接。`Waiting` 表示等待授权，`Paused` 表示暂停。`close()` 可以重复调用，收到终态后才完成回收。每个调用进程对同一目标只允许一个受管窗口。只需监听时，可用 `handle.on_session_event(|event| println!("{:?}", event.phase)).await;` 代替事件循环。
+
+更多参数和验收项见 [Runtime 设计文档](doc/runtime-design.md#remote)。
+
 ## 远程执行和交互终端
 
 控制端需要先启动 `adrt host`，并在另一个终端登录账号。被控端需要显式授权
@@ -324,7 +526,7 @@ adrt view 0123456789 --addr 192.168.0.110:21118 --view-only --seconds 10
 macOS 的真实画面和输入仍要求被控端的屏幕录制及辅助功能权限；
 仅能连接成功并不代表已经收到或显示画面。
 
-## TODO：系统服务、helper 与更新（第 5 步）
+## TODO：系统服务、helper 与更新（独立规划）
 
 暂缓实施，后续单独推进：
 

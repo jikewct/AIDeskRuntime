@@ -42,35 +42,18 @@ impl ViewArgs {
         #[cfg(feature = "desktop")]
         {
             use clap::Parser;
-            use std::ffi::OsString;
-            let mut args: Vec<OsString> = vec![
-                "view".into(),
-                endpoint_id.into(),
-                "--key".into(),
-                client.identity().key_path.as_os_str().to_owned(),
-                format!("--name={name}").into(),
-            ];
-            for addr in self.addr {
-                args.extend(["--addr".into(), addr.to_string().into()]);
-            }
-            for (enabled, flag) in [
-                (self.view_only, "--view-only"),
-                (self.no_public, "--no-public"),
-            ] {
-                if enabled {
-                    args.push(flag.into());
-                }
-            }
-            for (flag, value) in [
-                ("--display", self.display),
-                ("--fps", self.fps.map(|v| v.to_string())),
-                ("--mbps", self.mbps.map(|v| v.to_string())),
-                ("--seconds", self.seconds.map(|v| v.to_string())),
-            ] {
-                if let Some(value) = value {
-                    args.extend([flag.into(), value.into()]);
-                }
-            }
+            let options = aidesk_runtime::ViewOptions {
+                view_only: self.view_only,
+                addr: self.addr,
+                no_public: self.no_public,
+                display: self.display,
+                fps: self.fps,
+                mbps: self.mbps,
+                seconds: self.seconds,
+                ..Default::default()
+            };
+            let mut args = vec![std::ffi::OsString::from("view")];
+            args.extend(options.arguments(endpoint_id, name, &client.identity().key_path));
             for (flag, path) in [("--csv", self.csv), ("--script", self.script)] {
                 if let Some(path) = path {
                     args.extend([flag.into(), path.into_os_string()]);
@@ -87,10 +70,15 @@ pub(crate) fn run_internal(command: &crate::Command) -> Option<Result<i32>> {
     use clap::Parser;
     match command {
         crate::Command::RcView { arguments } => Some((|| {
+            let managed = arguments.first().is_some_and(|a| a == "--managed");
+            let arguments = &arguments[usize::from(managed)..];
             let command = aidesk_rc::EmbeddedView::try_parse_from(
                 std::iter::once(std::ffi::OsString::from("view")).chain(arguments.iter().cloned()),
             )?;
             let client = RuntimeClient::from_key(command.key()?.to_owned())?;
+            if managed {
+                aidesk_rc::embedded::watch_viewer_parent()?;
+            }
             client.view(command)?;
             Ok(0)
         })()),

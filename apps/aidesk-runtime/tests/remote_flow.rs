@@ -1,7 +1,7 @@
 mod common;
 use aidesk_device::LocalDeviceInfo;
-use aidesk_rc::CopyOptions;
 use aidesk_runtime::ExecOptions;
+use aidesk_runtime::{CopyOptions, ScreenshotOptions, UiAction};
 use aidesk_runtime::{Host, RuntimeClient};
 use anyhow::{Context, Result, ensure};
 use rc_ident::conn_code::ConnCode;
@@ -106,7 +106,7 @@ async fn controller_with_target(
             "expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600
         }))?,
     )?;
-    let device = json!({"id":"2","device_code":CODE,"name":"Target","platform":"linux",
+    let device = json!({"id":"2","device_code":CODE,"name":"Target","platform":std::env::consts::OS,
         "endpoint_id":target.endpoint_id,"runtime_version":"1","created_at":"now"});
     let page = json!({"devices":[device],"next_cursor":null});
     let app = Router::new()
@@ -225,6 +225,11 @@ async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Res
         )
         .await??;
         ensure!(result.exit_code == 124 && result.timed_out);
+        timeout(
+            Duration::from_secs(30),
+            structured_operations(&client, dir.path()),
+        )
+        .await??;
         ask(&host_id, &format!("auto\t{}\t0", controller.endpoint_id()))?;
         // Elevated requests must fail without a grant, without waiting for a desktop prompt.
         let denied = timeout(
@@ -348,4 +353,187 @@ async fn copy_round_trips_nested_binary_files_and_reports_failures() -> Result<(
     .await;
     tokio::join!(controller.stop(), host.stop());
     checks
+}
+
+async fn structured_operations(client: &RuntimeClient, root: &std::path::Path) -> Result<()> {
+    let remote = client.remote();
+    let source = root.join("source");
+    let uploaded = root.join("uploaded");
+    let dest = root.join("downloaded");
+    fs::create_dir_all(source.join("nested"))?;
+    let data: Vec<u8> = (0..=255).cycle().take(8192).collect();
+    fs::write(source.join("nested/data.bin"), &data)?;
+    fs::write(source.join("skip.tmp"), b"excluded")?;
+    let path = uploaded.to_str().unwrap();
+    let small = CopyOptions {
+        max_bytes: 8191,
+        ..Default::default()
+    };
+    ensure!(
+        remote
+            .upload(CODE, &source, "relative", Default::default())
+            .await
+            .is_err()
+    );
+    ensure!(
+        remote
+            .download(CODE, path, "relative", Default::default())
+            .await
+            .is_err()
+    );
+    let foreign = if cfg!(windows) {
+        "/root/test"
+    } else {
+        "C:/test"
+    };
+    ensure!(
+        remote
+            .download(CODE, foreign, &dest, Default::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("absolute path")
+    );
+    let result = remote
+        .upload(
+            CODE,
+            &source,
+            path,
+            CopyOptions {
+                max_bytes: 8192,
+                excludes: vec!["*.tmp".into()],
+                admin: false,
+            },
+        )
+        .await?;
+    ensure!((result.files, result.bytes) == (1, 8192));
+    ensure!(!uploaded.join("skip.tmp").exists());
+    ensure!(
+        remote
+            .download(CODE, path, root.join("limited"), small.clone())
+            .await
+            .is_err()
+    );
+    let result = remote
+        .download(CODE, path, &dest, Default::default())
+        .await?;
+    ensure!((result.files, result.bytes) == (1, 8192));
+    ensure!(fs::read(dest.join("nested/data.bin"))? == data);
+    ensure!(
+        remote
+            .upload(CODE, source.join("nested/data.bin"), path, small)
+            .await
+            .is_err()
+    );
+    ensure!(
+        remote
+            .download(
+                CODE,
+                root.join("missing").to_str().unwrap(),
+                &dest,
+                Default::default()
+            )
+            .await
+            .is_err()
+    );
+    let windows = remote
+        .windows(CODE, Some("aidesk-test-no-such-window"), 0.0)
+        .await;
+    let options = ScreenshotOptions {
+        region: Some([0, 0, 8, 8]),
+        format: Some("png".into()),
+        ..Default::default()
+    };
+    #[cfg(not(feature = "desktop"))]
+    {
+        ensure!(
+            windows
+                .unwrap_err()
+                .to_string()
+                .contains("unavailable on this headless host")
+        );
+        ensure!(remote.screenshot(CODE, options).await.is_err());
+        ensure!(remote.ui_action(CODE, UiAction::tree(None)).await.is_err());
+    }
+    #[cfg(feature = "desktop")]
+    {
+        let list = windows?;
+        ensure!(list.windows.is_empty());
+        if cfg!(windows) && !list.monitors.is_empty() {
+            let shot = remote.screenshot(CODE, options).await?;
+            ensure!(
+                shot.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    && shot.format == "png"
+                    && shot.width == 8
+                    && shot.height == 8
+            );
+        }
+        ensure!(
+            remote
+                .ui_action(CODE, UiAction::tree(Some(u64::MAX - 1)))
+                .await
+                .is_err()
+        );
+        use aidesk_runtime::{SessionPhase, ViewOptions};
+        let options = || ViewOptions {
+            executable: Some(env!("CARGO_BIN_EXE_aidesk-runtime").into()),
+            view_only: true,
+            no_public: true,
+            seconds: Some(2),
+            ..Default::default()
+        };
+        let mut handle = remote.open_view(CODE, options()).await?;
+        ensure!(handle.next_event().await.unwrap().phase == SessionPhase::Connecting);
+        ensure!(remote.open_view(CODE, options()).await.is_err());
+        handle.close();
+        handle.close();
+        let mut last = None;
+        while let Some(event) = handle.next_event().await {
+            ensure!(event.target == handle.target && event.local_id == handle.local_id);
+            last = Some(event.phase);
+        }
+        ensure!(
+            last == Some(SessionPhase::Cancelled),
+            "unexpected viewer state {last:?}"
+        );
+        let mut missing = options();
+        missing.executable = Some(root.join("missing-viewer"));
+        let mut retry = remote.open_view(CODE, missing).await?;
+        ensure!(retry.next_event().await.unwrap().phase == SessionPhase::Connecting);
+        ensure!(retry.next_event().await.unwrap().phase == SessionPhase::Failed);
+        ensure!(retry.next_event().await.is_none());
+        ensure!(client.status().await.is_ok());
+    }
+    Ok(())
+}
+
+/// Run inside a terminal. Enter "exit 7" in the first shell. The second
+/// connection is interrupted by stopping the test host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an interactive terminal"]
+async fn shell_restores_terminal_after_exit_and_disconnect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = common::service(&dir.path().join("host")).await?;
+    let host_id = target.local_device_info();
+    let (service, http) = controller_with_target(&dir.path().join("controller"), &host_id).await?;
+    let controller_id = service.local_device_info();
+    let controller = Host::start(service, &[]).await?;
+    let host = Host::start(target, std::slice::from_ref(&controller_id.endpoint_id)).await?;
+    pair(&controller_id, &host_id).await?;
+    let client = RuntimeClient::connect(controller_id.key_path.parent()).await?;
+    let remote = client.remote();
+    ensure!(remote.shell(CODE).await? == 7);
+    println!("Starting disconnect test");
+    let (result, ()) = tokio::join!(remote.shell(CODE), async {
+        sleep(Duration::from_secs(4)).await;
+        host.stop().await;
+    });
+    controller.stop().await;
+    http.abort();
+    ensure!(result.is_err());
+    println!("Enter restored to verify terminal input");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    ensure!(line.trim() == "restored");
+    Ok(())
 }

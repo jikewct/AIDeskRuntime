@@ -7,8 +7,14 @@ mod ipc;
 mod remote_service;
 mod runtime_client;
 
+#[cfg(feature = "desktop")]
+pub use aidesk_rc::desktop_bridge::SessionPhase;
+pub use aidesk_rc::{
+    CopyOptions,
+    embedded::{MonitorInfo, UiNodeInfo, WindowInfo},
+};
 pub use aidesk_rc::{ShellKind, embedded::ExecResult};
-pub use remote_service::{ExecOptions, RemoteService, RemoteTarget};
+pub use remote_service::*;
 
 pub use heartbeat::Status as HeartbeatStatus;
 pub use host::Host;
