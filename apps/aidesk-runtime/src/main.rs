@@ -6,6 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 
 mod copy;
 mod desktop;
+mod lobby;
 mod terminal;
 mod view;
 
@@ -61,6 +62,8 @@ enum Command {
     Desktop(desktop::DesktopCommand),
     /// Open the remote desktop in a native window (requires a desktop build).
     View(view::ViewArgs),
+    /// Open the native lobby and tray (requires a desktop build; no login required).
+    Lobby,
     #[cfg(feature = "desktop")]
     #[command(name = "__rc-view", hide = true)]
     RcView {
@@ -127,6 +130,9 @@ fn main() -> Result<()> {
         anyhow::bail!(
             "view requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
         );
+    }
+    if matches!(&cli.command, Command::Lobby) {
+        return lobby::run(cli);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -251,6 +257,7 @@ async fn run(cli: Cli) -> Result<()> {
                 | Command::Cp(_)
                 | Command::Desktop(_)
                 | Command::View(_)
+                | Command::Lobby
                 | Command::Identity => {
                     unreachable!()
                 }

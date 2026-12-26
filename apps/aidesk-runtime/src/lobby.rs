@@ -1,0 +1,45 @@
+use anyhow::Result;
+
+#[cfg(feature = "desktop")]
+mod directory;
+
+/// The lobby's native event loop owns the main thread, outside Tokio.
+pub(crate) fn run(cli: crate::Cli) -> Result<()> {
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = cli;
+        anyhow::bail!(
+            "lobby requires a desktop build: cargo build -p aidesk-runtime --features desktop --locked"
+        );
+    }
+    #[cfg(feature = "desktop")]
+    {
+        use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
+        use std::sync::Arc;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?,
+        );
+        let mut config = ClientConfig::new(cli.server);
+        config.use_proxy_env = !cli.no_proxy;
+        let client = AuthClient::new(config)?;
+        let mut service = match cli.data_dir {
+            Some(dir) => {
+                DeviceService::with_data_dir(client.clone(), Arc::new(KeyringSessionStore), dir)
+            }
+            None => DeviceService::new(client.clone(), Arc::new(KeyringSessionStore)),
+        };
+        let identity = runtime.block_on(service.prepare_local_identity())?;
+        let directory =
+            directory::Directory::start(&runtime, client, Arc::new(KeyringSessionStore));
+        let state = directory.state.clone();
+        let refresh = directory.refresh.clone();
+        aidesk_rc::Lobby::new(runtime, identity)
+            .with_directory(
+                Arc::new(move || state.read().unwrap().clone()),
+                Arc::new(move || refresh.notify_one()),
+            )
+            .run()
+    }
+}

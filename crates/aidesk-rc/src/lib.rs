@@ -5,6 +5,10 @@ use anyhow::{Context, Result, ensure};
 use remote_control::{Node, NodeOptions};
 
 mod ipc;
+#[cfg(feature = "desktop")]
+mod lobby;
+#[cfg(feature = "desktop")]
+pub use lobby::{Lobby, LobbyDevice, LobbyDirectory};
 mod terminal;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use remote_control::embedded::privacy_cover;
