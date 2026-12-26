@@ -16,16 +16,20 @@ const METHODS: &[&str] = &[
     "auth.me",
     "device.register",
     "device.list",
+    "device.directory",
     "device.get",
     "device.rename",
     "device.unbind",
     "device.heartbeat",
+    "device.heartbeat.status",
 ];
 
 pub(crate) struct DeviceApi {
     service: Mutex<DeviceService>,
+    requests: Mutex<()>,
     identity: LocalDeviceInfo,
     origin: String,
+    heartbeat: std::sync::RwLock<crate::heartbeat::Status>,
 }
 
 #[derive(Deserialize)]
@@ -43,9 +47,9 @@ fn empty_params() -> Value {
     json!({})
 }
 
-#[derive(Serialize)]
-struct ApiError {
-    code: &'static str,
+#[derive(Debug, Serialize)]
+pub(crate) struct ApiError {
+    pub(crate) code: &'static str,
     message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
@@ -151,10 +155,12 @@ enum Operation {
     Me,
     RegisterDevice(RegisterDevice),
     List,
+    Directory,
     Get(Code),
     Rename(Rename),
     Unbind(Code),
     Heartbeat(Code),
+    HeartbeatStatus,
 }
 
 fn params<T: DeserializeOwned>(value: Value) -> std::result::Result<T, ApiError> {
@@ -202,10 +208,18 @@ impl Operation {
                 let _: Empty = params(value)?;
                 Self::List
             }
+            "device.directory" => {
+                let _: Empty = params(value)?;
+                Self::Directory
+            }
             "device.get" => Self::Get(params(value)?),
             "device.rename" => Self::Rename(params(value)?),
             "device.unbind" => Self::Unbind(params(value)?),
             "device.heartbeat" => Self::Heartbeat(params(value)?),
+            "device.heartbeat.status" => {
+                let _: Empty = params(value)?;
+                Self::HeartbeatStatus
+            }
             _ => {
                 return Err(ApiError::new(
                     "method_not_found",
@@ -230,8 +244,10 @@ impl DeviceApi {
         let origin = service.server_origin().to_owned();
         Ok(Self {
             service: Mutex::new(service),
+            requests: Mutex::new(()),
             identity,
             origin,
+            heartbeat: std::sync::RwLock::new(crate::heartbeat::Status::default()),
         })
     }
 
@@ -295,17 +311,20 @@ impl DeviceApi {
                 return Ok(json!({
                     "api_version": VERSION, "runtime_version": env!("CARGO_PKG_VERSION"),
                     "server_origin": self.origin, "endpoint_id": self.identity.endpoint_id,
-                    "methods": METHODS,
+                    "methods": METHODS, "heartbeat": self.heartbeat_status(),
                 }));
             }
             Operation::Identity => return Ok(json!(self.identity)),
+            Operation::HeartbeatStatus => return Ok(json!(self.heartbeat_status())),
             _ => {}
         }
-        // Reject concurrent account mutations before any side effects. rc
-        // requests and offline identity/info reads never wait on this lock.
-        let mut service = self.service.try_lock().map_err(|_| {
+        // Reject concurrent foreground requests before side effects. A foreground
+        // request may wait for an accepted heartbeat, then takes precedence over
+        // the next background tick. rc and diagnostic reads never wait here.
+        let _request = self.requests.try_lock().map_err(|_| {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
+        let mut service = self.service.lock().await;
         if let Operation::Register(p) = operation {
             return Ok(json!(
                 service.register_account(&p.username, &p.password).await?
@@ -336,6 +355,10 @@ impl DeviceApi {
                     .await?
             )),
             Operation::List => Ok(json!(service.refresh_devices().await?)),
+            Operation::Directory => {
+                let devices = service.refresh_devices().await?.to_vec();
+                Ok(json!({"user": service.current_user(), "devices": devices}))
+            }
             Operation::Get(p) => Ok(json!(service.device(&p.device_code).await?)),
             Operation::Rename(p) => {
                 Ok(json!(service.rename_device(&p.device_code, &p.name).await?))
@@ -345,8 +368,29 @@ impl DeviceApi {
                 Ok(Value::Null)
             }
             Operation::Heartbeat(p) => Ok(json!(service.heartbeat(&p.device_code).await?)),
-            Operation::Info | Operation::Identity | Operation::Register(_) => unreachable!(),
+            Operation::Info
+            | Operation::Identity
+            | Operation::HeartbeatStatus
+            | Operation::Register(_) => unreachable!(),
         }
+    }
+
+    pub(crate) fn heartbeat_status(&self) -> crate::heartbeat::Status {
+        self.heartbeat.read().unwrap().clone()
+    }
+
+    pub(crate) fn set_heartbeat_status(&self, status: crate::heartbeat::Status) {
+        *self.heartbeat.write().unwrap() = status;
+    }
+
+    /// Background work yields to an in-flight API operation and never queues.
+    pub(crate) async fn heartbeat_tick(
+        &self,
+    ) -> std::result::Result<Option<aidesk_device::Device>, ApiError> {
+        let mut service = self.service.try_lock().map_err(|_| {
+            ApiError::new("busy", "Another account or device request is in progress")
+        })?;
+        service.heartbeat_local_device().await.map_err(Into::into)
     }
 
     #[cfg(test)]

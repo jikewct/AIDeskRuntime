@@ -1,5 +1,8 @@
-use aidesk_device::{AuthClient, DeviceService, Error, SessionStore};
+use aidesk_device::{Device, LocalDeviceInfo, User};
 use aidesk_rc::{LobbyDevice, LobbyDirectory};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
 use tokio::{
     sync::Notify,
@@ -14,11 +17,7 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    pub fn start(
-        runtime: &tokio::runtime::Runtime,
-        client: AuthClient,
-        store: Arc<dyn SessionStore>,
-    ) -> Self {
+    pub fn start(runtime: &tokio::runtime::Runtime, identity: LocalDeviceInfo) -> Self {
         let state = Arc::new(RwLock::new(LobbyDirectory {
             message: "正在读取账号设备…".into(),
             refreshing: true,
@@ -28,11 +27,14 @@ impl Directory {
         let snapshot = state.clone();
         let wake = refresh.clone();
         let task = runtime.spawn(async move {
+            // connect_lobby wakes us only after the host is ready. Duplicate
+            // launches that merely raise an existing window never fetch.
+            wake.notified().await;
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 tokio::select! { _ = interval.tick() => {}, _ = wake.notified() => {} }
-                update(&snapshot, client.clone(), store.clone()).await;
+                update(&snapshot, identity.clone()).await;
             }
         });
         Self {
@@ -49,20 +51,56 @@ impl Drop for Directory {
     }
 }
 
-async fn load(client: AuthClient, store: Arc<dyn SessionStore>) -> Result<LobbyDirectory, Error> {
-    // Re-read shared credentials every time: CLI login/logout/account switches
-    // must not leave the lobby using a previous in-memory session.
-    let mut service = DeviceService::new(client, store);
-    if !service.restore_session().await? {
-        return Err(Error::NotAuthenticated);
+#[derive(Deserialize)]
+struct AccountDirectory {
+    user: User,
+    devices: Vec<Device>,
+}
+
+async fn load(identity: LocalDeviceInfo) -> Result<LobbyDirectory> {
+    // Use the actual host's account service, including when attaching to a host
+    // configured with a different account-server origin than the lobby CLI.
+    let reply = tokio::task::spawn_blocking(move || {
+        let client = crate::ipc::Client::load(&identity.key_path, &identity.endpoint_id)?;
+        client.request(
+            &json!({
+                "version": crate::device_api::VERSION,
+                "id": "lobby-directory",
+                "method": "device.directory",
+                "params": {},
+            })
+            .to_string(),
+        )
+    })
+    .await??;
+    let reply: Value = serde_json::from_str(&reply)?;
+    ensure!(
+        reply["version"] == crate::device_api::VERSION && reply["id"] == "lobby-directory",
+        "invalid Runtime API response"
+    );
+    if let Some(error) = reply.get("error") {
+        return Ok(LobbyDirectory {
+            message: match error["code"].as_str() {
+                Some("not_authenticated") => {
+                    "尚未登录或会话已失效，请先运行 adrt login，再刷新账号设备"
+                }
+                Some("busy") => "账号服务正在处理其他请求，请稍后刷新",
+                Some("method_not_found") => "当前 host 不支持账号设备目录，请更新并重启 host",
+                _ => "账号设备刷新失败，请检查 Runtime 的账号服务地址和网络后重试",
+            }
+            .into(),
+            ..Default::default()
+        });
     }
-    let username = service
-        .current_user()
-        .map(|user| user.username.clone())
-        .unwrap_or_default();
-    let devices = service
-        .refresh_devices()
-        .await?
+    let directory: AccountDirectory = serde_json::from_value(
+        reply
+            .get("result")
+            .context("missing account directory")?
+            .clone(),
+    )?;
+    let username = directory.user.username;
+    let devices = directory
+        .devices
         .iter()
         .map(|device| LobbyDevice {
             endpoint_id: device.endpoint_id.clone(),
@@ -79,16 +117,12 @@ async fn load(client: AuthClient, store: Arc<dyn SessionStore>) -> Result<LobbyD
     })
 }
 
-async fn update(state: &RwLock<LobbyDirectory>, client: AuthClient, store: Arc<dyn SessionStore>) {
+async fn update(state: &RwLock<LobbyDirectory>, identity: LocalDeviceInfo) {
     state.write().unwrap().refreshing = true;
-    let directory = match tokio::time::timeout(Duration::from_secs(30), load(client, store)).await {
+    let directory = match tokio::time::timeout(Duration::from_secs(30), load(identity)).await {
         Ok(Ok(directory)) => directory,
-        Ok(Err(Error::NotAuthenticated | Error::Api { status: 401, .. })) => LobbyDirectory {
-            message: "尚未登录或会话已失效，请先运行 adrt login，再刷新账号设备".into(),
-            ..Default::default()
-        },
-        Ok(Err(error)) => LobbyDirectory {
-            message: format!("账号设备刷新失败：{error}；请检查账号服务地址和网络后重试"),
+        Ok(Err(_)) => LobbyDirectory {
+            message: "无法读取 Runtime 账号设备，请检查 host 状态后重试".into(),
             ..Default::default()
         },
         Err(_) => LobbyDirectory {
@@ -104,7 +138,9 @@ async fn update(state: &RwLock<LobbyDirectory>, client: AuthClient, store: Arc<d
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aidesk_device::{ClientConfig, MemorySessionStore, Session};
+    use aidesk_device::{
+        AuthClient, ClientConfig, DeviceService, MemorySessionStore, Session, SessionStore,
+    };
     use serde_json::json;
     use std::{
         io::{BufRead, BufReader, Write},
@@ -171,19 +207,35 @@ mod tests {
             json!({"user":user,"access_token":"a".repeat(64),"expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600}),
         )?;
         store.save(client.server_origin(), &session)?;
+        let dir = tempfile::tempdir()?;
+        let mut service = DeviceService::with_data_dir(client.clone(), store.clone(), dir.path());
+        let identity = service.prepare_local_identity().await?;
+        let api = Arc::new(crate::device_api::DeviceApi::new(service)?);
+        let ipc = crate::ipc::Server::start(
+            Arc::new(|_| anyhow::bail!("unexpected rc request")),
+            &identity.key_path,
+            identity.endpoint_id.clone(),
+            api,
+        )
+        .await?;
         let state = RwLock::new(LobbyDirectory::default());
-        update(&state, client.clone(), store.clone()).await;
+        update(&state, identity.clone()).await;
         assert_eq!(state.read().unwrap().devices.len(), 2);
         assert_eq!(state.read().unwrap().devices[0].device_code, "0000000001");
         assert!(state.read().unwrap().message.contains("alice"));
-        update(&state, client.clone(), store.clone()).await;
+        update(&state, identity.clone()).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(state.read().unwrap().message.contains("adrt login"));
         assert!(store.load(client.server_origin())?.is_none());
         // A missing shared session never queries the HTTP directory.
-        update(&state, client, store).await;
+        update(&state, identity.clone()).await;
         assert!(state.read().unwrap().devices.is_empty());
         assert!(!state.read().unwrap().refreshing);
+        // Unavailable hosts also clear the previously displayed account.
+        ipc.stop().await;
+        update(&state, identity).await;
+        assert!(state.read().unwrap().devices.is_empty());
+        assert!(state.read().unwrap().message.contains("host"));
         server.join().unwrap();
         Ok(())
     }

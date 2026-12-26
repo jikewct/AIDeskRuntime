@@ -52,15 +52,24 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `auth.logout` | `{}` | `null`；撤销当前会话并清理本地凭据 |
 | `device.register` | `name` | 绑定或更新本机设备，返回设备资料 |
 | `device.list` | `{}` | 当前账号完整设备列表，自动获取所有分页 |
+| `device.directory` | `{}` | `{ "user": 用户资料, "devices": 完整设备列表 }`，同一请求内读取，用于 lobby 账号设备目录 |
 | `device.get` | `device_code` | 设备资料 |
 | `device.rename` | `device_code`, `name` | 更新后的设备资料 |
 | `device.unbind` | `device_code` | `null`；解除账号绑定 |
 | `device.heartbeat` | `device_code` | 使用本机身份签名发送一次心跳，返回设备资料 |
+| `device.heartbeat.status` | `{}` | 自动心跳的 `state`、`device_code`、`last_success_at`（Unix 秒或 null）、`error`（错误码或 null），无需登录 |
 
 `device.register` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
 签名接口只允许 DeviceService 的设备挑战流程，不提供通用签名。
-除账号注册／登录、会话恢复／退出、本机身份和 Runtime 信息外，其余方法要求有效会话。
-`device.heartbeat` 只发送一次，本期没有自动注册、自动心跳或设备状态事件订阅。
+除账号注册／登录、会话恢复／退出、本机身份、Runtime 信息和心跳诊断外，其余方法要求有效会话。
+`device.heartbeat` 只发送一次。拥有节点的 Runtime 在有效会话和本机绑定存在时，
+自动立即上报，成功后每 30 秒续期；未登录／未绑定时每 30 秒检查，
+临时错误按 5、10、20、40、60 秒退避重试，繁忙时 5 秒重试。
+自动调度随 host 停止而结束，附着大厅不另起任务；不自动注册、不恢复解绑，尚无状态事件订阅。
+`runtime.info` 的 `heartbeat` 字段也返回心跳诊断。状态包括 `starting`、`online`、
+`not_authenticated`、`not_bound`、`busy`、`retrying`、`error`、`stopped`。
+`online` 表示最近一次自动心跳成功，设备当前在线状态应以服务端设备列表为准。
+`last_success_at` 在临时失败时保留，在未登录／未绑定时清空。
 账号成员关系、重命名和解绑均不修改 rc 的控制授权、信任列表或现有远控会话。
 
 ## 会话、并发与错误
@@ -74,7 +83,8 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 本机身份与登录账号无关，退出或解绑不会删除私钥。
 
 账号／设备操作串行执行，遇到正在处理的操作时立即返回 `busy`，不排队执行写操作。
-本机身份、Runtime 信息及旧 rc 请求不受此锁影响。正常停止等待已接收的账号／设备请求完成，
+前台请求会等待已接受的自动心跳完成，后台任务遇到服务繁忙时跳过，不抢占前台操作。
+本机身份、Runtime 信息、心跳诊断及旧 rc 请求不受此锁影响。正常停止等待已接收的账号／设备请求完成，
 不在会话保存或设备写入中途取消；旧 rc 长轮询会在停止时结束等待。
 
 本仓库 IPC 客户端对 JSON 响应等待 60 秒，HTTP 请求仍沿用 AuthClient 的单次请求超时。

@@ -8,6 +8,7 @@ mod command;
 mod copy;
 mod desktop;
 mod device_api;
+mod heartbeat;
 mod host;
 mod ipc;
 mod lobby;

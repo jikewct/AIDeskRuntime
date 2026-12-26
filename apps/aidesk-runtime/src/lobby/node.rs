@@ -88,9 +88,16 @@ impl Lobby {
         let owner = Arc::new(self);
         let connect = owner.clone();
         let shutdown = owner.clone();
+        let connected = refresh_directory.clone();
         let result = embedded::lobby(LobbyOptions {
             key,
-            connect: Arc::new(move || connect.connect()),
+            connect: Arc::new(move || {
+                let request = connect.connect()?;
+                if let Some(refresh) = &connected {
+                    refresh();
+                }
+                Ok(request)
+            }),
             shutdown: Arc::new(move || shutdown.stop()),
             directory,
             refresh_directory,
@@ -175,9 +182,8 @@ mod tests {
     #[test]
     fn lobby_attaches_to_existing_host_and_never_stops_it() -> Result<()> {
         let (_dir, runtime, identity) = fixture()?;
-        let host = runtime.block_on(Host::start(
-            runtime.block_on(DeviceApi::for_test(&identity))?,
-        ))?;
+        let host_devices = runtime.block_on(DeviceApi::for_test(&identity))?;
+        let host = runtime.block_on(Host::start(host_devices.clone()))?;
         let descriptor = identity.key_path.with_file_name("node-ipc.json");
         let before = fs::read(&descriptor)?;
         let lobby = Lobby::new(
@@ -187,14 +193,18 @@ mod tests {
         let checks = (|| -> Result<()> {
             let request = lobby.connect()?;
             anyhow::ensure!(lobby.owned.lock().unwrap().is_none());
+            anyhow::ensure!(lobby.devices.heartbeat_status().state == "stopped");
+            anyhow::ensure!(host_devices.heartbeat_status().state != "stopped");
             anyhow::ensure!(request("peek")?.contains(&identity.endpoint_id));
             lobby.stop();
             anyhow::ensure!(!host.is_closed());
+            anyhow::ensure!(host_devices.heartbeat_status().state != "stopped");
             anyhow::ensure!(fs::read(&descriptor)? == before);
             anyhow::ensure!(request("peek")?.starts_with("ok\t"));
             Ok(())
         })();
         runtime.block_on(host.stop());
+        anyhow::ensure!(host_devices.heartbeat_status().state == "stopped");
         checks
     }
 }

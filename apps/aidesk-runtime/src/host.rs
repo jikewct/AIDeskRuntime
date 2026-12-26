@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub(crate) struct Host {
     rc: RcService,
     ipc: crate::ipc::Server,
+    heartbeat: crate::heartbeat::Heartbeat,
 }
 
 impl Host {
@@ -37,7 +38,8 @@ impl Host {
                 return Err(error.context("start AIDesk local IPC"));
             }
         };
-        Ok(Self { rc, ipc })
+        let heartbeat = crate::heartbeat::Heartbeat::start(devices);
+        Ok(Self { rc, ipc, heartbeat })
     }
 
     pub(crate) fn endpoint_id(&self) -> String {
@@ -50,6 +52,7 @@ impl Host {
     }
 
     pub(crate) async fn stop(&self) {
+        self.heartbeat.stop().await;
         self.ipc.stop().await;
         self.rc.stop().await;
     }

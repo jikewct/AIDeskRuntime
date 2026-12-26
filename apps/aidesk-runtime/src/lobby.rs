@@ -27,15 +27,12 @@ pub(crate) fn run(cli: crate::Cli) -> Result<()> {
         config.use_proxy_env = !cli.no_proxy;
         let client = AuthClient::new(config)?;
         let mut service = match cli.data_dir {
-            Some(dir) => {
-                DeviceService::with_data_dir(client.clone(), Arc::new(KeyringSessionStore), dir)
-            }
-            None => DeviceService::new(client.clone(), Arc::new(KeyringSessionStore)),
+            Some(dir) => DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), dir),
+            None => DeviceService::new(client, Arc::new(KeyringSessionStore)),
         };
         runtime.block_on(service.prepare_local_identity())?;
         let devices = Arc::new(crate::device_api::DeviceApi::new(service)?);
-        let directory =
-            directory::Directory::start(&runtime, client, Arc::new(KeyringSessionStore));
+        let directory = directory::Directory::start(&runtime, devices.identity().clone());
         let state = directory.state.clone();
         let refresh = directory.refresh.clone();
         node::Lobby::new(runtime, devices)

@@ -264,6 +264,25 @@ impl DeviceService {
         self.checked(result).await
     }
 
+    /// Refresh shared credentials and membership before reporting this identity.
+    /// A missing binding is deliberately not recreated: explicit unbinds persist.
+    pub async fn heartbeat_local_device(&mut self) -> Result<Option<Device>, Error> {
+        if !self.reload_session().await? {
+            return Err(Error::NotAuthenticated);
+        }
+        let endpoint = self.prepare_local_identity().await?.endpoint_id;
+        let code = self
+            .refresh_devices()
+            .await?
+            .iter()
+            .find(|device| device.endpoint_id == endpoint)
+            .map(|device| device.device_code.clone());
+        match code {
+            Some(code) => self.heartbeat(&code).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub async fn heartbeat(&mut self, code: &str) -> Result<Device, Error> {
         let session = self.session()?;
         let identity = self.identity().await?;
