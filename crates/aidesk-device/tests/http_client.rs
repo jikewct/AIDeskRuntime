@@ -8,8 +8,8 @@ use std::{
 
 use aidesk_device::DeviceIdentity;
 use aidesk_device::{
-    AuthClient, ClientConfig, DeviceMetadata, DeviceService, Error, MemorySessionStore, Session,
-    SessionStore, StorageError,
+    AuthClient, ClientConfig, DeviceService, Error, MemorySessionStore, Session, SessionStore,
+    StorageError,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -132,17 +132,24 @@ async fn service_restores_session_fetches_pages_and_clears_revoked_state() -> Re
         let store = Arc::new(MemorySessionStore::default());
         let client = server.client()?;
         let scope = client.server_origin().to_owned();
-        let mut service = DeviceService::new(client.clone(), store.clone());
-        ensure!(!service.restore_session().await?);
+        let mut service = DeviceService::with_data_dir(
+            client.clone(),
+            store.clone(),
+            tempfile::tempdir()?.path(),
+        )
+        .await?;
+        ensure!(service.restore_session().await?.is_none());
         service.login("alice", "any-test-password").await?;
-        ensure!(service.refresh_devices().await?.len() == 2);
+        ensure!(service.list_devices().await?.len() == 2);
         ensure!(matches!(
             service.login("other", "test").await,
             Err(Error::AlreadyAuthenticated)
         ));
-        let mut restored = DeviceService::new(client, store.clone());
+        let mut restored =
+            DeviceService::with_data_dir(client, store.clone(), tempfile::tempdir()?.path())
+                .await?;
         ensure!(
-            restored.restore_session().await?
+            restored.restore_session().await?.is_some()
                 && restored.current_user().context("missing restored user")?.id == "1"
         );
         let session = store.load(&scope)?.context("missing stored session")?;
@@ -154,15 +161,15 @@ async fn service_restores_session_fetches_pages_and_clears_revoked_state() -> Re
         revoked.store(true, Ordering::SeqCst);
         ensure!(
             service
-                .refresh_devices()
+                .list_devices()
                 .await
                 .is_err_and(|error| error.is_unauthorized())
         );
-        ensure!(service.current_user().is_none() && service.cached_devices().is_empty());
+        ensure!(service.current_user().is_none());
         ensure!(store.load(&scope)?.is_none());
         ensure!(
             restored
-                .me()
+                .list_devices()
                 .await
                 .is_err_and(|error| error.is_unauthorized())
         );
@@ -194,18 +201,16 @@ async fn invalid_challenge_is_not_signed_or_submitted() -> Result<()> {
             server.client()?,
             Arc::new(MemorySessionStore::default()),
             dir.path(),
-        );
+        )
+        .await?;
         service.login("alice", "test-password").await?;
-        let error = service
-            .register_local_device(&DeviceMetadata {
-                name: "Test".into(),
-                platform: "macos".into(),
-                runtime_version: "0.1.0".into(),
-            })
-            .await;
+        let error = service.bind_device().await;
         ensure!(matches!(error, Err(Error::Identity(_))));
         ensure!(matches!(
-            service.heartbeat("0123456789").await,
+            server
+                .client()?
+                .device_heartbeat("0123456789", &DeviceIdentity::load(&key)?)
+                .await,
             Err(Error::Identity(_))
         ));
         ensure!(submitted.load(Ordering::SeqCst) == 0);
@@ -294,7 +299,12 @@ async fn failed_credential_save_revokes_the_new_session() -> Result<()> {
         );
     let mut server = Server::start(app).await?;
     let result = async {
-        let mut service = DeviceService::new(server.client()?, Arc::new(FailingStore));
+        let mut service = DeviceService::with_data_dir(
+            server.client()?,
+            Arc::new(FailingStore),
+            tempfile::tempdir()?.path(),
+        )
+        .await?;
         ensure!(matches!(
             service.login("alice", "test-password").await,
             Err(Error::Storage(_))
@@ -393,11 +403,11 @@ fn identity_uses_the_existing_key_and_checks_the_signing_context() -> Result<()>
     );
     let signature = identity.sign_registration_challenge("1", &challenge, &message)?;
     let heartbeat = format!(
-        "aidesk/device-heartbeat/v1\n{challenge}\n1\n0123456789\n{}",
+        "aidesk/device-heartbeat/v2\n{challenge}\n0123456789\n{}",
         identity.endpoint_id()
     );
     let heartbeat_signature =
-        identity.sign_heartbeat_challenge("1", "0123456789", &challenge, &heartbeat)?;
+        identity.sign_device_challenge(Some("0123456789"), &challenge, &heartbeat)?;
     let mut heartbeat_bytes = [0; 64];
     for (i, b) in heartbeat_bytes.iter_mut().enumerate() {
         *b = u8::from_str_radix(&heartbeat_signature[i * 2..i * 2 + 2], 16)?;
@@ -413,12 +423,12 @@ fn identity_uses_the_existing_key_and_checks_the_signing_context() -> Result<()>
     );
     ensure!(
         identity
-            .sign_heartbeat_challenge("1", "0123456789", &challenge, &message)
+            .sign_device_challenge(Some("0123456789"), &challenge, &message)
             .is_err()
     );
     ensure!(
         identity
-            .sign_heartbeat_challenge("1", "0123456780", &challenge, &heartbeat)
+            .sign_device_challenge(Some("0123456780"), &challenge, &heartbeat)
             .is_err()
     );
     let mut bytes = [0; 64];

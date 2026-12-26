@@ -1,5 +1,5 @@
 use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use host::Host;
 use std::{path::PathBuf, sync::Arc};
@@ -95,24 +95,12 @@ enum Command {
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         name: String,
     },
-    /// Keep reporting this device's presence every 30 seconds until Ctrl-C.
-    Heartbeat {
-        device_code: String,
-        /// Send one heartbeat and exit.
-        #[arg(long)]
-        once: bool,
-    },
-    RegisterDevice {
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = std::env::consts::OS)]
-        platform: String,
-    },
-    /// Bind this device to the logged-in account (also used to rebind after unbinding).
-    BindDevice {
-        #[arg(long)]
-        name: String,
-    },
+    /// Send one immediate heartbeat for this host.
+    Heartbeat,
+    /// Obtain this host's stable device code without signing in.
+    DeviceCode,
+    /// Bind this host to the current account.
+    BindDevice,
     ShowDevice {
         device_code: String,
     },
@@ -190,17 +178,18 @@ async fn run(cli: Cli) -> Result<()> {
         let mut config = ClientConfig::new(cli.server);
         config.use_proxy_env = !cli.no_proxy;
         let client = AuthClient::new(config)?;
-        let mut service = match cli.data_dir {
+        let service = match cli.data_dir {
             Some(data_dir) => {
                 DeviceService::with_data_dir(client, Arc::new(KeyringSessionStore), data_dir)
+                    .await?
             }
-            None => DeviceService::new(client, Arc::new(KeyringSessionStore)),
+            None => DeviceService::new(client, Arc::new(KeyringSessionStore)).await?,
         };
-        let identity = service.prepare_local_identity().await?;
+        let identity = service.local_device_info();
         if let Command::Host { allow } = cli.command {
             let shutdown = host_shutdown_signal()?;
             let host =
-                Host::start_with_allowed(Arc::new(device_api::DeviceApi::new(service)?), &allow)
+                Host::start_with_allowed(Arc::new(device_api::DeviceApi::new(service)), &allow)
                     .await?;
             eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
             let result = shutdown.await;
@@ -229,15 +218,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Logout => host.request("auth.logout", json!({})).await?,
         Command::Me => host.request("auth.me", json!({})).await?,
         Command::Devices => host.request("device.list", json!({})).await?,
-        Command::RegisterDevice { name, platform } => {
-            ensure!(
-                platform == std::env::consts::OS,
-                "device platform is determined by the Host; --platform must match the local platform"
-            );
-            host.request("device.register", json!({"name":name}))
-                .await?
-        }
-        Command::BindDevice { name } => host.request("device.bind", json!({"name":name})).await?,
+        Command::DeviceCode => host.request("device.code", json!({})).await?,
+        Command::BindDevice => host.request("device.bind", json!({})).await?,
         Command::ShowDevice { device_code } => {
             host.request("device.get", json!({"device_code":device_code}))
                 .await?
@@ -253,27 +235,7 @@ async fn run(cli: Cli) -> Result<()> {
             host.request("device.unbind", json!({"device_code":device_code}))
                 .await?
         }
-        Command::Heartbeat { device_code, once } => {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = shutdown_signal() => break,
-                    _ = interval.tick() => {
-                        match host.request("device.heartbeat", json!({"device_code":device_code})).await {
-                            Ok(device) => println!("{}", serde_json::to_string(&device)?),
-                            Err(error) => {
-                                let retry = error.downcast_ref::<runtime_client::RemoteError>().is_some_and(|error| matches!(error.code.as_str(), "network_error" | "rate_limited" | "server_error" | "busy"));
-                                if once || !retry { return Err(error); }
-                                eprintln!("Heartbeat failed; retrying in 30 seconds: {error}");
-                            }
-                        }
-                        if once { break; }
-                    }
-                }
-            }
-            serde_json::Value::Null
-        }
+        Command::Heartbeat => host.request("device.heartbeat", json!({})).await?,
         _ => unreachable!(
             "bootstrap, desktop and remote commands are dispatched before account requests"
         ),
@@ -299,19 +261,5 @@ fn host_shutdown_signal() -> Result<impl std::future::Future<Output = Result<()>
     #[cfg(not(unix))]
     {
         Ok(async { Ok(tokio::signal::ctrl_c().await?) })
-    }
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
     }
 }

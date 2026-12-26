@@ -72,7 +72,7 @@ adrt --data-dir /absolute/path/aidesk-data identity
 若旧版本曾通过 `--key` 使用外部密钥，可将 `--data-dir` 指向原 `device.key` 所在目录以沿用身份（文件名需为 device.key）；
 程序不会自动搜索、导入或修改其他 rc 实例的密钥。
 
-单独初始化身份不会访问服务器。启动 host 或 lobby 后，无需账号登录，宿主会凭本机密钥自动注册设备、获取稳定的 10 位设备码并发送设备心跳；登录后另行绑定账号。
+单独初始化身份不会访问服务器。启动 host 或 lobby 后，无需账号登录，宿主会凭本机密钥自动注册设备、获取稳定的 10 位设备码并发送设备心跳；主动登录时自动尝试绑定本机。
 
 ## 前台通信节点
 
@@ -103,7 +103,7 @@ adrt --data-dir ~/.aidesk-test-host lobby
 
 大厅使用 DeviceService 的持久化身份、rc 本地连接状态、连接码和中继配置。
 账号设备目录通过 Runtime IPC 的 `device.directory` 统一入口，调用宿主的
-`DeviceService.refresh_devices()`，在同一请求内返回账号资料和设备列表。
+`DeviceService.list_devices()`，在同一请求内返回账号资料和设备列表。
 附着已有 host 时使用该 host 配置的账号服务器，复用其系统凭据存储中的登录会话。每 15 秒自动刷新，也可在设备页手动刷新。
 未登录、会话失效或网络异常时会显示提示，本地节点及本地 rc 设备列表仍可使用。
 在另一个终端执行 `adrt login`／`adrt logout` 后，下次刷新会重新读取共享会话。
@@ -198,7 +198,7 @@ adrt host
 将下面的 `<controller_endpoint_id>` 替换为终端一的 endpoint ID：
 
 ```bash
-adrt --data-dir ~/.aidesk-test-host bind-device --name local-test
+adrt --data-dir ~/.aidesk-test-host bind-device
 adrt --data-dir ~/.aidesk-test-host host --allow <controller_endpoint_id>
 ```
 
@@ -320,22 +320,13 @@ adrt me
 注册密码要求 12～128 个字符，最多 512 字节。密码在终端隐藏输入，不会显示在屏幕上。
 注册不会自动登录。注册、登录前会输出实际使用的 `Account server` 地址。
 
-## 注册设备
+## 获取设备码和绑定本机
 
-```bash
-adrt register-device --name "我的 Mac"
-```
+运行 `adrt device-code` 获取本机的 10 位数字码。首次通过密钥挑战获取，之后直接返回进程内的设备码。
+该操作无需登录。私钥只保存在本机，同一服务端和密钥对应稳定的设备码。
 
-注册使用 DeviceService 管理的本机身份，私钥保持在本地，只提交公钥和挑战签名。
-平台由 Host 根据本机操作系统生成；保留的 `--platform` 参数只接受与本机一致的值。
-
-成功后返回设备资料，包括 `device_code`（10 位数字字符串）和 `endpoint_id`（公钥）。
-注册不要求登录，也不绑定账号；同一服务端、同一密钥重复注册保留设备 ID 和数字码。
-登录后宿主会为首次加入当前账号的本机身份自动绑定。显式绑定或解绑后重新绑定使用：
-
-```bash
-adrt bind-device --name "我的 Mac"
-```
+主动登录时尝试绑定本机。结果中的 `user` 为登录用户，`device_bound` 表示绑定是否成功。
+绑定冲突或网络错误会保留登录状态，详情见 `binding_error`。解决问题后运行 `adrt bind-device` 重试。
 
 ## 查询、重命名和解绑
 
@@ -355,33 +346,22 @@ adrt rename-device 0123456789 --name "开发工作站"
 adrt unbind-device 0123456789
 ```
 
-解绑不会删除本机密钥或服务端设备身份记录。重新绑定需要在该设备登录目标账号并执行 `adrt bind-device --name "我的设备"`。
+解绑不会删除本机密钥或服务端设备身份记录。重新绑定可执行 `adrt bind-device` 或再次主动登录。
 
 ## 心跳与在线状态
 
 `host`（包括大厅自建的 host）启动后立即用本机设备密钥获取设备码并发送心跳，
 成功后每 30 秒续期，不要求账号登录或系统凭据存储可用。默认名称按平台使用 Mac、Windows PC 或 Linux PC。
 登录状态和账号成员关系另行检查；退出登录、会话过期或解绑均不影响设备码和设备心跳。
-账号绑定历史保存在数据目录的 `registrations/` 下，按账号服务、账号和设备身份隔离。
-已知设备后续被解绑时不自动绑回；重启仍保留此行为，需要显式 `bind-device` 重新绑定。
-其他终端登录、退出或切换账号后，下轮心跳会重新读取凭据和设备成员关系。
+Host 独立刷新账号成员关系。恢复会话、重启和心跳均不会重新绑定已解绑设备。
 网络、限流和服务端异常按 5、10、20、40、60 秒退避重试，后台遇到服务繁忙时 5 秒后重试。
 停止 host 会结束调度并等待已开始的上报完成；服务端在线状态在 90 秒窗口到期后自然失效。
 
 可通过 Runtime IPC 的 `device.heartbeat.status` 或 `runtime.info` 的 `heartbeat` 字段
 查看调度状态、最近成功时间和错误摘要；大厅仍以服务端返回的账号在线状态为准。
 
-手动诊断时，仍可使用注册返回的设备码发送心跳，DeviceService 自动使用本机密钥签名：
-
-```bash
-# 发送一次后退出
-adrt heartbeat 0123456789 --once
-
-# 持续运行，立即报到，随后每 30 秒发送一次
-adrt heartbeat 0123456789
-```
-
-持续模式可通过 Ctrl-C 或 SIGTERM 结束。服务端最近 90 秒收到有效设备心跳时，设备显示在线，与账号会话无关。
+运行 `adrt heartbeat` 可立即发送一次本机心跳。
+服务端最近 90 秒收到有效设备心跳时，设备显示在线，与账号会话无关。
 设备列表返回 `online` 和 `last_seen_at`；后台设备目录也会展示并定期刷新。
 在线表示心跳进程最近报到，不保证 rc Node 已启动或远程连接可用。
 

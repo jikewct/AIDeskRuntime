@@ -250,12 +250,13 @@ mod tests {
         let key = dir.path().join("device.key");
         let client =
             aidesk_device::AuthClient::new(aidesk_device::ClientConfig::new("http://127.0.0.1:9"))?;
-        let mut service = aidesk_device::DeviceService::with_data_dir(
+        let service = aidesk_device::DeviceService::with_data_dir(
             client,
             Arc::new(aidesk_device::MemorySessionStore::default()),
             dir.path(),
-        );
-        let identity = service.prepare_local_identity().await?;
+        )
+        .await?;
+        let identity = service.local_device_info();
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let server = Server::start(
@@ -265,7 +266,7 @@ mod tests {
             }),
             &key,
             identity.endpoint_id.clone(),
-            Arc::new(DeviceApi::new(service)?),
+            Arc::new(DeviceApi::new(service)),
         )
         .await?;
         assert!(Client::load(&key, "other-identity").is_err());
@@ -334,12 +335,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let client =
             aidesk_device::AuthClient::new(aidesk_device::ClientConfig::new("http://127.0.0.1:9"))?;
-        let mut service = aidesk_device::DeviceService::with_data_dir(
+        let service = aidesk_device::DeviceService::with_data_dir(
             client,
             Arc::new(aidesk_device::MemorySessionStore::default()),
             dir.path(),
-        );
-        let identity = service.prepare_local_identity().await?;
+        )
+        .await?;
+        let identity = service.local_device_info();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let wait_gate = gate.clone();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -356,7 +358,7 @@ mod tests {
             }),
             &identity.key_path,
             identity.endpoint_id.clone(),
-            Arc::new(DeviceApi::new(service)?),
+            Arc::new(DeviceApi::new(service)),
         )
         .await?;
         let request = tokio::task::spawn_blocking(move || {

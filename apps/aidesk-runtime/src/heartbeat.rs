@@ -51,8 +51,6 @@ impl Heartbeat {
         let task = tokio::spawn(async move {
             let mut backoff = retry;
             while !*stopped.borrow() {
-                // Finish accepted work before shutdown, including credential-store
-                // writes. HTTP requests retain AuthClient's bounded timeouts.
                 let result = devices.heartbeat_tick().await;
                 let previous = devices.heartbeat_status();
                 let mut status = Status {
@@ -61,7 +59,7 @@ impl Heartbeat {
                     ..Default::default()
                 };
                 let delay = match result {
-                    Ok(Some(device)) => {
+                    Ok(device) => {
                         status.state = "online";
                         status.device_code = Some(device.device_code);
                         status.last_success_at = SystemTime::now()
@@ -71,21 +69,9 @@ impl Heartbeat {
                         backoff = retry;
                         period
                     }
-                    Ok(None) => {
-                        status.state = "not_bound";
-                        status.last_success_at = None;
-                        backoff = retry;
-                        period
-                    }
                     Err(error) => {
                         status.error = Some(error.code);
                         match error.code {
-                            "not_authenticated" => {
-                                status.state = "not_authenticated";
-                                status.last_success_at = None;
-                                backoff = retry;
-                                period
-                            }
                             "busy" => {
                                 status.state = "busy";
                                 retry

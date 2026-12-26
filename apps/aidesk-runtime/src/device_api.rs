@@ -1,5 +1,6 @@
 //! Versioned account/device requests on the Runtime's authenticated IPC.
-use aidesk_device::{DeviceMetadata, DeviceService, Error, LocalDeviceInfo};
+use aidesk_device::{DeviceService, Error, LocalDeviceInfo};
+#[cfg(test)]
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ const METHODS: &[&str] = &[
     "auth.logout",
     "auth.restore",
     "auth.me",
-    "device.register",
+    "device.code",
     "device.bind",
     "device.list",
     "device.directory",
@@ -141,12 +142,6 @@ struct Rename {
     name: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterDevice {
-    name: String,
-}
-
 enum Operation {
     Info,
     Identity,
@@ -155,14 +150,14 @@ enum Operation {
     Logout,
     Restore,
     Me,
-    BindDevice(RegisterDevice),
-    RegisterDevice(RegisterDevice),
+    BindDevice,
+    DeviceCode,
     List,
     Directory,
     Get(Code),
     Rename(Rename),
     Unbind(Code),
-    Heartbeat(Code),
+    Heartbeat,
     HeartbeatStatus,
 }
 
@@ -206,8 +201,14 @@ impl Operation {
                 let _: Empty = params(value)?;
                 Self::Me
             }
-            "device.bind" => Self::BindDevice(params(value)?),
-            "device.register" => Self::RegisterDevice(params(value)?),
+            "device.bind" => {
+                let _: Empty = params(value)?;
+                Self::BindDevice
+            }
+            "device.code" => {
+                let _: Empty = params(value)?;
+                Self::DeviceCode
+            }
             "device.list" => {
                 let _: Empty = params(value)?;
                 Self::List
@@ -219,7 +220,10 @@ impl Operation {
             "device.get" => Self::Get(params(value)?),
             "device.rename" => Self::Rename(params(value)?),
             "device.unbind" => Self::Unbind(params(value)?),
-            "device.heartbeat" => Self::Heartbeat(params(value)?),
+            "device.heartbeat" => {
+                let _: Empty = params(value)?;
+                Self::Heartbeat
+            }
             "device.heartbeat.status" => {
                 let _: Empty = params(value)?;
                 Self::HeartbeatStatus
@@ -232,7 +236,7 @@ impl Operation {
             }
         };
         match &op {
-            Self::Get(p) | Self::Unbind(p) | Self::Heartbeat(p) => validate_code(&p.device_code)?,
+            Self::Get(p) | Self::Unbind(p) => validate_code(&p.device_code)?,
             Self::Rename(p) => validate_code(&p.device_code)?,
             _ => {}
         }
@@ -241,19 +245,17 @@ impl Operation {
 }
 
 impl DeviceApi {
-    pub(crate) fn new(service: DeviceService) -> Result<Self> {
-        let identity = service
-            .local_device_info()
-            .context("prepare the local identity before starting Runtime IPC")?;
+    pub(crate) fn new(service: DeviceService) -> Self {
+        let identity = service.local_device_info();
         let origin = service.server_origin().to_owned();
-        Ok(Self {
+        Self {
             service: Mutex::new(service),
             requests: Mutex::new(()),
             identity,
             origin,
             heartbeat: std::sync::RwLock::new(crate::heartbeat::Status::default()),
             peer_sync: std::sync::RwLock::new(None),
-        })
+        }
     }
 
     pub(crate) fn identity(&self) -> &LocalDeviceInfo {
@@ -330,71 +332,74 @@ impl DeviceApi {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
         let mut service = self.service.lock().await;
-        if let Operation::RegisterDevice(p) = operation {
-            let device = service
-                .enroll_local_device(&DeviceMetadata {
-                    name: p.name,
-                    platform: std::env::consts::OS.into(),
-                    runtime_version: env!("CARGO_PKG_VERSION").into(),
-                })
-                .await?;
-            self.heartbeat.write().unwrap().device_code = Some(device.device_code.clone());
-            return Ok(json!(device));
-        }
-        if let Operation::Heartbeat(p) = operation {
-            return Ok(json!(service.heartbeat(&p.device_code).await?));
-        }
-        if let Operation::Register(p) = operation {
-            return Ok(json!(
-                service.register_account(&p.username, &p.password).await?
-            ));
-        }
-        // CLI and lobby share the same origin-scoped credential store. Do not
-        // continue using a session that another process has logged out/replaced.
-        let previous_user = service.current_user().map(|user| user.id.clone());
-        let authenticated = match service.reload_session().await {
-            Ok(authenticated) => authenticated,
-            Err(error) => {
-                self.sync_account_peers(&[])?;
-                return Err(error.into());
+        match operation {
+            Operation::DeviceCode => {
+                let code = service.get_device_code().await?;
+                self.heartbeat.write().unwrap().device_code = Some(code.clone());
+                Ok(json!({"device_code": code}))
             }
+            Operation::Heartbeat => Ok(json!(self.report_presence(&mut service).await?)),
+            Operation::Register(p) => Ok(json!(service.register(&p.username, &p.password).await?)),
+            _ => {
+                let result = self.account_request(&mut service, operation).await;
+                if service.current_user().is_none()
+                    || result
+                        .as_ref()
+                        .is_err_and(|e| e.code == "credential_store_error")
+                {
+                    self.sync_account_peers(&[])?;
+                }
+                result
+            }
+        }
+    }
+
+    /// Account operations share credentials but never drive device presence.
+    async fn account_request(
+        &self,
+        service: &mut DeviceService,
+        operation: Operation,
+    ) -> std::result::Result<Value, ApiError> {
+        let previous = service.current_user().map(|u| u.id.clone());
+        if let Operation::Login(p) = operation {
+            let result = service.login(&p.username, &p.password).await;
+            if previous.as_deref() != service.current_user().map(|u| u.id.as_str()) {
+                self.sync_account_peers(&[])?;
+            }
+            let login = result?;
+            self.heartbeat.write().unwrap().device_code =
+                service.local_device().map(|d| d.device_code.clone());
+            return Ok(json!({
+                "user": login.user,
+                "device_bound": login.binding.is_ok(),
+                "binding_error": login.binding.err().map(ApiError::from),
+            }));
+        }
+        if matches!(operation, Operation::Logout) {
+            service.logout().await?;
+            return Ok(Value::Null);
+        }
+        let user = if matches!(operation, Operation::Restore | Operation::Me) {
+            service.restore_session().await?
+        } else {
+            service.sync_session().await?
         };
-        if !authenticated
-            || previous_user.as_deref() != service.current_user().map(|user| user.id.as_str())
-        {
+        if previous.as_deref() != user.map(|u| u.id.as_str()) {
             self.sync_account_peers(&[])?;
         }
         match operation {
-            Operation::Login(p) => Ok(json!(service.login(&p.username, &p.password).await?)),
-            Operation::Logout => {
-                service.logout().await?;
-                self.sync_account_peers(&[])?;
-                Ok(Value::Null)
-            }
-            Operation::Restore => {
-                Ok(json!({"authenticated": authenticated, "user": service.current_user()}))
-            }
-            _ if !authenticated => Err(Error::NotAuthenticated.into()),
-            // reload_session has just validated and refreshed this user.
-            Operation::Me => Ok(json!(service.current_user())),
-            Operation::BindDevice(p) => Ok(json!(
-                service
-                    .register_local_device(&DeviceMetadata {
-                        name: p.name,
-                        platform: std::env::consts::OS.into(),
-                        runtime_version: env!("CARGO_PKG_VERSION").into(),
-                    })
-                    .await?
-            )),
-            Operation::List => {
-                let devices = service.refresh_devices().await?.to_vec();
+            Operation::Restore => Ok(json!({"authenticated": user.is_some(), "user": user})),
+            _ if user.is_none() => Err(Error::NotAuthenticated.into()),
+            Operation::Me => Ok(json!(user)),
+            Operation::BindDevice => Ok(json!(service.bind_device().await?)),
+            Operation::List | Operation::Directory => {
+                let devices = service.list_devices().await?;
                 self.sync_directory_peers(&devices)?;
-                Ok(json!(devices))
-            }
-            Operation::Directory => {
-                let devices = service.refresh_devices().await?.to_vec();
-                self.sync_directory_peers(&devices)?;
-                Ok(json!({"user": service.current_user(), "devices": devices}))
+                if matches!(operation, Operation::Directory) {
+                    Ok(json!({"user": service.current_user(), "devices": devices}))
+                } else {
+                    Ok(json!(devices))
+                }
             }
             Operation::Get(p) => Ok(json!(service.device(&p.device_code).await?)),
             Operation::Rename(p) => {
@@ -402,14 +407,10 @@ impl DeviceApi {
             }
             Operation::Unbind(p) => {
                 service.unbind_device(&p.device_code).await?;
+                self.sync_account_peers(&[])?;
                 Ok(Value::Null)
             }
-            Operation::Info
-            | Operation::Identity
-            | Operation::HeartbeatStatus
-            | Operation::RegisterDevice(_)
-            | Operation::Heartbeat(_)
-            | Operation::Register(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -421,36 +422,34 @@ impl DeviceApi {
         *self.heartbeat.write().unwrap() = status;
     }
 
-    /// Background work yields to an in-flight API operation and never queues.
+    /// Run one automatic heartbeat without accessing account storage.
     pub(crate) async fn heartbeat_tick(
         &self,
-    ) -> std::result::Result<Option<aidesk_device::Device>, ApiError> {
+    ) -> std::result::Result<aidesk_device::Device, ApiError> {
         let mut service = self.service.try_lock().map_err(|_| {
             ApiError::new("busy", "Another account or device request is in progress")
         })?;
-        let metadata = DeviceMetadata {
-            name: match std::env::consts::OS {
-                "macos" => "Mac",
-                "windows" => "Windows PC",
-                "linux" => "Linux PC",
-                _ => "AIDesk Device",
-            }
-            .into(),
-            platform: std::env::consts::OS.into(),
-            runtime_version: env!("CARGO_PKG_VERSION").into(),
-        };
-        let result = service.heartbeat_local_device(&metadata).await;
-        if let Some(device) = service.local_device() {
-            self.heartbeat.write().unwrap().device_code = Some(device.device_code.clone());
-        }
-        // Account errors must not turn a live, authenticated device offline.
-        // Clear peer privileges whenever membership cannot be revalidated.
-        if service.sync_account_devices(&metadata).await.is_ok() {
-            self.sync_directory_peers(service.cached_devices())?;
-        } else {
-            self.sync_account_peers(&[])?;
-        }
+        self.report_presence(&mut service).await
+    }
+
+    async fn report_presence(
+        &self,
+        service: &mut DeviceService,
+    ) -> std::result::Result<aidesk_device::Device, ApiError> {
+        let result = service.heartbeat().await;
+        self.heartbeat.write().unwrap().device_code =
+            service.local_device().map(|d| d.device_code.clone());
         result.map_err(Into::into)
+    }
+
+    /// Revalidate remote-control membership even when the lobby is closed.
+    pub(crate) async fn refresh_account_peers(&self) {
+        let mut service = self.service.lock().await;
+        let devices = match service.sync_session().await {
+            Ok(Some(_)) => service.list_devices().await.ok(),
+            _ => None,
+        };
+        let _ = self.sync_directory_peers(devices.as_deref().unwrap_or_default());
     }
 
     pub(crate) fn set_peer_sync(&self, sync: Option<aidesk_rc::AccountPeerSync>) {
@@ -495,16 +494,17 @@ impl DeviceApi {
         use aidesk_device::{AuthClient, ClientConfig, MemorySessionStore};
         use std::sync::Arc;
         let client = AuthClient::new(ClientConfig::new("http://127.0.0.1:9"))?;
-        let mut service = DeviceService::with_data_dir(
+        let service = DeviceService::with_data_dir(
             client,
             Arc::new(MemorySessionStore::default()),
             identity
                 .key_path
                 .parent()
                 .context("missing data directory")?,
-        );
-        anyhow::ensure!(service.prepare_local_identity().await? == *identity);
-        Ok(Arc::new(Self::new(service)?))
+        )
+        .await?;
+        anyhow::ensure!(service.local_device_info() == *identity);
+        Ok(Arc::new(Self::new(service)))
     }
 }
 

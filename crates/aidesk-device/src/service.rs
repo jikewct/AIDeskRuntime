@@ -1,109 +1,120 @@
 use crate::{
-    AuthClient, Device, DeviceIdentity, DeviceMetadata, Error, IdentityError, LocalDeviceInfo,
-    Session, SessionStore, StorageError, User,
+    AuthClient, Device, DeviceIdentity, Error, IdentityError, LocalDeviceInfo, Session,
+    SessionStore, StorageError, User,
     client::{now, valid_token, validate_id},
     default_data_dir,
+    types::DeviceMetadata,
 };
-use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
+
+/// Login can succeed even if binding needs a manual retry.
+pub struct LoginResult {
+    pub user: User,
+    pub binding: Result<Device, Error>,
+}
 
 pub struct DeviceService {
     client: AuthClient,
     store: Arc<dyn SessionStore>,
     session: Option<Session>,
-    devices: Vec<Device>,
-    identity_path: Option<PathBuf>,
-    identity: Option<Arc<DeviceIdentity>>,
+    identity: DeviceIdentity,
+    key_path: PathBuf,
     local_device: Option<Device>,
 }
 
 impl DeviceService {
-    pub fn new(client: AuthClient, store: Arc<dyn SessionStore>) -> Self {
-        Self {
+    /// Load or create the local key without contacting the server.
+    pub async fn new(client: AuthClient, store: Arc<dyn SessionStore>) -> Result<Self, Error> {
+        Self::with_data_dir(client, store, default_data_dir()?).await
+    }
+
+    /// Use a separate data directory for each local identity.
+    pub async fn with_data_dir(
+        client: AuthClient,
+        store: Arc<dyn SessionStore>,
+        dir: impl Into<PathBuf>,
+    ) -> Result<Self, Error> {
+        let key_path =
+            std::path::absolute(dir.into().join("device.key")).map_err(IdentityError::from)?;
+        let path = key_path.clone();
+        let identity = tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(path))
+            .await
+            .map_err(|_| IdentityError::InitializationFailed)??;
+        Ok(Self {
             client,
             store,
             session: None,
-            devices: Vec::new(),
-            identity_path: None,
-            identity: None,
+            identity,
+            key_path,
             local_device: None,
-        }
-    }
-
-    /// Separate directories represent separate device identities, even when
-    /// they use the same account. This does not change credential-store scope.
-    pub fn with_data_dir(
-        client: AuthClient,
-        store: Arc<dyn SessionStore>,
-        data_dir: impl Into<PathBuf>,
-    ) -> Self {
-        let mut service = Self::new(client, store);
-        service.identity_path = Some(data_dir.into().join("device.key"));
-        service
-    }
-
-    /// Initializes the local identity without requiring a login or network.
-    pub async fn prepare_local_identity(&mut self) -> Result<LocalDeviceInfo, Error> {
-        if self.identity.is_none() {
-            let path = match &self.identity_path {
-                Some(path) => path.clone(),
-                None => default_data_dir()?.join("device.key"),
-            };
-            let path = if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir()
-                    .map_err(IdentityError::from)?
-                    .join(path)
-            };
-            let key_path = path.clone();
-            let identity =
-                tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(key_path))
-                    .await
-                    .map_err(|_| IdentityError::InitializationFailed)??;
-            self.identity_path = Some(path);
-            self.identity = Some(Arc::new(identity));
-        }
-        self.local_device_info()
-            .ok_or_else(|| IdentityError::InitializationFailed.into())
-    }
-
-    pub fn local_device_info(&self) -> Option<LocalDeviceInfo> {
-        Some(LocalDeviceInfo {
-            endpoint_id: self.identity.as_ref()?.endpoint_id(),
-            key_path: self.identity_path.as_ref()?.clone(),
         })
     }
 
-    async fn identity(&mut self) -> Result<Arc<DeviceIdentity>, Error> {
-        self.prepare_local_identity().await?;
-        self.identity
-            .clone()
-            .ok_or_else(|| IdentityError::InitializationFailed.into())
+    /// Return public identity details for the local node.
+    pub fn local_device_info(&self) -> LocalDeviceInfo {
+        LocalDeviceInfo {
+            endpoint_id: self.identity.endpoint_id(),
+            key_path: self.key_path.clone(),
+        }
     }
 
+    /// Return the active user without making a request.
     pub fn current_user(&self) -> Option<&User> {
         self.session.as_ref().map(|s| &s.user)
     }
 
+    /// Return the server scope used for credentials.
     pub fn server_origin(&self) -> &str {
         self.client.server_origin()
     }
 
-    /// Re-read shared credentials after another CLI or UI has logged in/out.
-    /// Keep the prepared identity, but never retain an old account's snapshot.
-    pub async fn reload_session(&mut self) -> Result<bool, Error> {
-        self.session = None;
-        self.devices.clear();
-        self.restore_session().await
-    }
-    /// In-memory snapshot from the last successful fetch or device operation.
-    pub fn cached_devices(&self) -> &[Device] {
-        &self.devices
-    }
-
+    /// Return the last confirmed local device, if enrolled.
     pub fn local_device(&self) -> Option<&Device> {
         self.local_device.as_ref()
+    }
+
+    fn metadata() -> DeviceMetadata {
+        DeviceMetadata {
+            name: match std::env::consts::OS {
+                "macos" => "Mac",
+                "windows" => "Windows PC",
+                "linux" => "Linux PC",
+                _ => "AIDesk Device",
+            }
+            .into(),
+            platform: std::env::consts::OS.into(),
+            runtime_version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    /// Obtain a stable device code once per process, without signing in.
+    pub async fn get_device_code(&mut self) -> Result<String, Error> {
+        if let Some(device) = &self.local_device {
+            return Ok(device.device_code.clone());
+        }
+        let mut device = self
+            .client
+            .enroll_device(&self.identity, &Self::metadata(), None)
+            .await?;
+        device.is_current = true;
+        let code = device.device_code.clone();
+        self.local_device = Some(device);
+        Ok(code)
+    }
+
+    /// Report presence independently of account credentials.
+    pub async fn heartbeat(&mut self) -> Result<Device, Error> {
+        let code = self.get_device_code().await?;
+        let mut result = self.client.device_heartbeat(&code, &self.identity).await;
+        match &mut result {
+            Ok(device) => {
+                device.is_current = true;
+                self.local_device = Some(device.clone());
+            }
+            Err(Error::Api { status: 404, .. }) => self.local_device = None,
+            _ => {}
+        }
+        result
     }
 
     async fn load(&self) -> Result<Option<Session>, Error> {
@@ -126,7 +137,6 @@ impl DeviceService {
 
     async fn clear(&mut self) -> Result<(), Error> {
         self.session = None;
-        self.devices.clear();
         let store = self.store.clone();
         let scope = self.client.server_origin().to_owned();
         tokio::task::spawn_blocking(move || store.clear(&scope))
@@ -146,40 +156,53 @@ impl DeviceService {
         self.session.clone().ok_or(Error::NotAuthenticated)
     }
 
-    pub async fn register_account(&self, username: &str, password: &str) -> Result<User, Error> {
+    /// Create an account without signing in.
+    pub async fn register(&self, username: &str, password: &str) -> Result<User, Error> {
         self.client.register_account(username, password).await
     }
 
-    /// Validates a persisted token with the server before exposing a user profile.
-    pub async fn restore_session(&mut self) -> Result<bool, Error> {
-        if self.session.is_some() {
-            return Ok(true);
-        }
+    /// Explicitly validate stored credentials without binding the device.
+    pub async fn restore_session(&mut self) -> Result<Option<&User>, Error> {
+        self.session = None;
+        self.sync_session().await
+    }
+
+    /// Only verify with the server when credentials change.
+    pub async fn sync_session(&mut self) -> Result<Option<&User>, Error> {
         let Some(mut session) = self.load().await? else {
-            return Ok(false);
+            self.session = None;
+            return Ok(None);
         };
         if !valid_token(&session.access_token) || session.expires_at <= now()? {
             self.clear().await?;
-            return Ok(false);
+            return Ok(None);
         }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.access_token == session.access_token)
+        {
+            return Ok(self.current_user());
+        }
+        self.session = None;
         match self.client.me(&session).await {
             Ok(user) => {
                 validate_id(&user.id)?;
                 session.user = user;
-                self.save(session.clone()).await?;
                 self.session = Some(session);
-                Ok(true)
+                Ok(self.current_user())
             }
             Err(error) if error.is_unauthorized() => {
                 self.clear().await?;
-                Ok(false)
+                Ok(None)
             }
             Err(error) => Err(error),
         }
     }
 
-    pub async fn login(&mut self, username: &str, password: &str) -> Result<User, Error> {
-        if self.restore_session().await? {
+    /// Persist the login, then try to bind this device exactly once.
+    pub async fn login(&mut self, username: &str, password: &str) -> Result<LoginResult, Error> {
+        if self.sync_session().await?.is_some() {
             return Err(Error::AlreadyAuthenticated);
         }
         let session = self.client.login(username, password).await?;
@@ -190,13 +213,17 @@ impl DeviceService {
         }
         let user = session.user.clone();
         self.session = Some(session);
-        self.devices.clear();
-        Ok(user)
+        let binding = self.bind_device().await;
+        match binding {
+            Err(error) if self.session.is_none() => Err(error),
+            binding => Ok(LoginResult { user, binding }),
+        }
     }
 
+    /// Revoke the session, keeping device identity and presence intact.
     pub async fn logout(&mut self) -> Result<(), Error> {
-        if self.session.is_none() && !self.restore_session().await? {
-            return self.clear().await;
+        if self.sync_session().await?.is_none() {
+            return Ok(());
         }
         let result = self.client.logout(&self.session()?).await;
         match result {
@@ -207,211 +234,64 @@ impl DeviceService {
         }
     }
 
-    pub async fn me(&mut self) -> Result<User, Error> {
-        let result = self.client.me(&self.session()?).await;
-        let user = self.checked(result).await?;
-        let mut session = self.session()?;
-        session.user = user.clone();
-        self.save(session.clone()).await?;
-        self.session = Some(session);
-        Ok(user)
-    }
-
-    pub async fn register_local_device(
-        &mut self,
-        metadata: &DeviceMetadata,
-    ) -> Result<Device, Error> {
+    /// Bind explicitly using the account token and proof of key ownership.
+    pub async fn bind_device(&mut self) -> Result<Device, Error> {
         let session = self.session()?;
-        let identity = self.identity().await?;
+        let code = self.get_device_code().await?;
+        let mut metadata = Self::metadata();
+        if let Some(device) = &self.local_device {
+            metadata.name.clone_from(&device.name);
+        }
         let result = self
             .client
-            .register_device(&session, &identity, metadata)
+            .enroll_device(&self.identity, &metadata, Some(&session))
             .await;
-        let device = self.checked(result).await?;
-        self.remember_local_registration().await?;
-        self.cache(device.clone());
+        let mut device = self.checked(result).await?;
+        device.is_current = true;
+        if device.device_code != code {
+            self.local_device = None;
+            return Err(Error::Protocol("bound device code mismatch"));
+        }
         Ok(device)
     }
 
-    pub async fn refresh_devices(&mut self) -> Result<&[Device], Error> {
+    /// Fetch all pages of the current account's devices without caching them.
+    pub async fn list_devices(&mut self) -> Result<Vec<Device>, Error> {
         let session = self.session()?;
-        let mut devices = Vec::new();
-        let mut ids = HashSet::new();
-        let mut after: Option<String> = None;
-        loop {
-            let result = self
-                .client
-                .list_devices_page(&session, after.as_deref(), 100)
-                .await;
-            let page = self.checked(result).await?;
-            for device in page.devices {
-                if !ids.insert(device.id.clone()) {
-                    return Err(Error::Protocol("duplicate device in pagination"));
-                }
-                devices.push(device);
-            }
-            match page.next_cursor {
-                None => break,
-                Some(next) => {
-                    let next_value = validate_id(&next)?;
-                    if after.as_ref().is_some_and(|previous| {
-                        validate_id(previous).is_ok_and(|value| next_value <= value)
-                    }) {
-                        return Err(Error::Protocol("pagination cursor did not advance"));
-                    }
-                    after = Some(next);
-                }
-            }
+        let result = self.client.list_devices(&session).await;
+        let mut devices = self.checked(result).await?;
+        let endpoint = self.identity.endpoint_id();
+        for device in &mut devices {
+            device.is_current = device.endpoint_id == endpoint;
         }
-        self.devices = devices;
-        Ok(&self.devices)
+        Ok(devices)
     }
 
+    /// Look up a device in the signed-in account.
     pub async fn device(&mut self, code: &str) -> Result<Device, Error> {
         let result = self.client.device(&self.session()?, code).await;
-        self.checked(result).await
-    }
-
-    /// Registration and presence never read account credentials.
-    pub async fn enroll_local_device(
-        &mut self,
-        metadata: &DeviceMetadata,
-    ) -> Result<Device, Error> {
-        let identity = self.identity().await?;
-        let device = self.client.enroll_device(&identity, metadata).await?;
-        self.local_device = Some(device.clone());
+        let mut device = self.checked(result).await?;
+        device.is_current = device.endpoint_id == self.identity.endpoint_id();
         Ok(device)
     }
 
-    pub async fn heartbeat_local_device(
-        &mut self,
-        metadata: &DeviceMetadata,
-    ) -> Result<Option<Device>, Error> {
-        if self.local_device.is_none() {
-            self.enroll_local_device(metadata).await?;
-        }
-        let code = self.local_device.as_ref().unwrap().device_code.clone();
-        let identity = self.identity().await?;
-        let result = self.client.device_heartbeat(&code, &identity).await;
-        // A reset/replaced server may have forgotten this identity. Re-enroll
-        // on the next tick without ever replacing the local key.
-        if matches!(&result, Err(Error::Api { status: 404, .. })) {
-            self.local_device = None;
-        }
-        let device = result?;
-        self.local_device = Some(device.clone());
-        Ok(Some(device))
-    }
-
-    /// Account binding and membership are separate from device presence.
-    /// Remember known bindings across restarts so explicit unbinds persist.
-    pub async fn sync_account_devices(&mut self, metadata: &DeviceMetadata) -> Result<(), Error> {
-        if !self.reload_session().await? {
-            return Err(Error::NotAuthenticated);
-        }
-        let endpoint = self.prepare_local_identity().await?.endpoint_id;
-        let code = self
-            .refresh_devices()
-            .await?
-            .iter()
-            .find(|device| device.endpoint_id == endpoint)
-            .map(|device| device.device_code.clone());
-        match code {
-            Some(_) => {
-                self.remember_local_registration().await?;
-            }
-            None => {
-                let marker = self.local_registration_marker()?;
-                let known = tokio::task::spawn_blocking(move || marker.try_exists())
-                    .await
-                    .map_err(|_| IdentityError::InitializationFailed)?
-                    .map_err(IdentityError::from)?;
-                if known {
-                    return Ok(());
-                }
-                self.register_local_device(metadata).await?;
-            }
-        }
-        Ok(())
-    }
-
-    fn local_registration_marker(&self) -> Result<PathBuf, Error> {
-        let identity = self
-            .local_device_info()
-            .ok_or(IdentityError::InitializationFailed)?;
-        let user = self.current_user().ok_or(Error::NotAuthenticated)?;
-        let origin: String = Sha256::digest(self.server_origin().as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok(identity
-            .key_path
-            .with_file_name("registrations")
-            .join(format!("{origin}-{}-{}", user.id, identity.endpoint_id)))
-    }
-
-    async fn remember_local_registration(&self) -> Result<(), Error> {
-        let marker = self.local_registration_marker()?;
-        tokio::task::spawn_blocking(move || -> Result<(), IdentityError> {
-            let mut directory = std::fs::DirBuilder::new();
-            directory.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                directory.mode(0o700);
-            }
-            directory.create(marker.parent().ok_or(IdentityError::InitializationFailed)?)?;
-            let mut file = std::fs::OpenOptions::new();
-            file.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                file.mode(0o600);
-            }
-            match file.open(marker) {
-                Ok(_) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await
-        .map_err(|_| IdentityError::InitializationFailed)??;
-        Ok(())
-    }
-
-    pub async fn heartbeat(&mut self, code: &str) -> Result<Device, Error> {
-        let identity = self.identity().await?;
-        let device = self.client.device_heartbeat(code, &identity).await?;
-        self.local_device = Some(device.clone());
-        // Keep the account snapshot's binding metadata intact.
-        if let Some(cached) = self.devices.iter_mut().find(|d| d.device_code == code) {
-            cached.online = device.online;
-            cached.last_seen_at = device.last_seen_at.clone();
-        }
-        Ok(device)
-    }
-
+    /// Rename an account device.
     pub async fn rename_device(&mut self, code: &str, name: &str) -> Result<Device, Error> {
         let result = self
             .client
             .rename_device(&self.session()?, code, name)
             .await;
-        let device = self.checked(result).await?;
-        self.cache(device.clone());
+        let mut device = self.checked(result).await?;
+        device.is_current = device.endpoint_id == self.identity.endpoint_id();
+        if let Some(local) = self.local_device.as_mut().filter(|d| d.device_code == code) {
+            local.name.clone_from(&device.name);
+        }
         Ok(device)
     }
 
+    /// Remove an account binding without changing device identity.
     pub async fn unbind_device(&mut self, code: &str) -> Result<(), Error> {
         let result = self.client.unbind_device(&self.session()?, code).await;
-        self.checked(result).await?;
-        self.devices.retain(|d| d.device_code != code);
-        Ok(())
-    }
-
-    fn cache(&mut self, device: Device) {
-        match self.devices.iter_mut().find(|d| d.id == device.id) {
-            Some(existing) => *existing = device,
-            None => self.devices.push(device),
-        }
+        self.checked(result).await
     }
 }

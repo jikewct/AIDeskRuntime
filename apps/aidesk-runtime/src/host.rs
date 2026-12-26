@@ -9,6 +9,7 @@ pub(crate) struct Host {
     devices: Arc<DeviceApi>,
     ipc: crate::ipc::Server,
     heartbeat: crate::heartbeat::Heartbeat,
+    peer_refresh: tokio::task::JoinHandle<()>,
 }
 
 impl Host {
@@ -45,7 +46,15 @@ impl Host {
         };
         devices.set_peer_sync(Some(rc.account_peer_sync()));
         let heartbeat = crate::heartbeat::Heartbeat::start(devices.clone());
+        let peers = devices.clone();
+        let peer_refresh = tokio::spawn(async move {
+            loop {
+                peers.refresh_account_peers().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
         Ok(Self {
+            peer_refresh,
             rc,
             devices,
             ipc,
@@ -63,6 +72,7 @@ impl Host {
     }
 
     pub(crate) async fn stop(&self) {
+        self.peer_refresh.abort();
         self.heartbeat.stop().await;
         self.devices.set_peer_sync(None);
         self.ipc.stop().await;
@@ -78,3 +88,9 @@ impl Host {
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.peer_refresh.abort();
+    }
+}

@@ -97,7 +97,7 @@ aidesk/device-registration/v1
 
 账号绑定必须同时证明有效账号会话和设备私钥持有权，不能用匿名设备挑战创建绑定。
 新账号绑定已有匿名设备时复用原设备码；同一设备只能绑定一个账号，归属冲突返回 409。
-绑定响应的 `bound_at` 为 UTC 时间。Runtime 的 `adrt bind-device --name "我的设备"` 使用此流程。
+绑定响应的 `bound_at` 为 UTC 时间。Runtime 的 `adrt bind-device` 使用此流程。
 传入无效的 Authorization 头会返回 401，不会静默降级到匿名注册或心跳。
 
 以下管理接口仍要求有效账号会话，并仅允许访问该账号绑定的设备：

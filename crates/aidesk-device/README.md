@@ -1,5 +1,7 @@
 # AIDesk 设备客户端
 
+[DeviceService 设计](../../docs/device-service.md) 介绍启动流程、接口输入输出、状态归属与异常处理。
+
 第三阶段提供账号 HTTP 客户端和 DeviceService，供 Runtime 及后续 UI 接入。
 DeviceService 拥有本机设备身份，负责初始化、持久化、公钥获取和签名，不依赖 aidesk-rc。
 Runtime 将这份身份转换为 RcService 自己的 `NodeIdentity` 启动配置；DeviceService 与 RcService 互不依赖。
@@ -7,7 +9,7 @@ Runtime 将这份身份转换为 RcService 自己的 `NodeIdentity` 启动配置
 | 接口 | 职责 |
 | --- | --- |
 | `AuthClient` / `ClientConfig` | 注册、登录、退出、当前用户和设备 HTTP API；超时、响应检查与错误分类 |
-| `DeviceService` | 本机身份、会话恢复、设备注册、自动分页查询、详情、重命名、解绑和内存设备快照 |
+| `DeviceService` | 本机身份、会话恢复、设备注册、自动分页查询、详情、重命名、解绑和独立心跳 |
 | `SessionStore` | 按服务端 origin 隔离会话，可注入存储实现 |
 | `MemorySessionStore` | 进程内会话存储，适合测试或不持久化的宿主 |
 | `KeyringSessionStore` | `native-keyring` feature 启用的系统凭据存储，Runtime 默认使用 |
@@ -31,7 +33,7 @@ cargo run -p aidesk-runtime --locked -- register-account --username alice
 cargo run -p aidesk-runtime --locked -- login --username alice
 cargo run -p aidesk-runtime --locked -- me
 cargo run -p aidesk-runtime --locked -- identity
-cargo run -p aidesk-runtime --locked -- register-device --name '我的电脑'
+cargo run -p aidesk-runtime --locked -- device-code
 cargo run -p aidesk-runtime --locked -- devices
 cargo run -p aidesk-runtime --locked -- show-device 0123456789
 cargo run -p aidesk-runtime --locked -- rename-device 0123456789 --name '开发电脑'
@@ -56,15 +58,14 @@ cargo run -p aidesk-runtime --locked -- logout
 
 示例设备码需要替换为注册接口返回的实际数字码。
 
-Runtime 启动时调用 `prepare_local_identity()`，首次创建、以后加载本机密钥；`identity` 命令可离线查看身份。
+Runtime 启动时调用 `DeviceService::new(...).await`，首次创建、以后加载本机密钥；`identity` 命令可离线查看身份。
 默认使用当前用户主目录下 `~/.aidesk/device.key`，CLI 支持 `--data-dir` / AIDESK_DATA_DIR。
-库宿主可使用 `DeviceService::with_data_dir(client, store, path)` 指定目录，测试应使用临时目录。
-`enroll_local_device(&metadata)` 使用本机密钥获取设备码，不读取账号凭据，也不创建账号绑定。
-`heartbeat_local_device(&metadata)` 在首次使用时自动注册，再凭设备密钥上报心跳；未登录或解绑后仍正常工作。
-`heartbeat(code)` 可手动发送同样的设备心跳。`local_device()` 返回本进程最近的本机注册资料，独立于账号快照。
-`register_local_device(&metadata)` 保留为账号绑定入口，需要有效会话；`sync_account_devices(&metadata)`
-负责恢复会话、查询账号设备并为首次加入账号的本机身份自动绑定。
-绑定历史按服务地址、账号和身份持久化，重启不会恢复显式解绑。定时调度由 Runtime Host 管理。
+库宿主可使用 `DeviceService::with_data_dir(client, store, path).await` 指定目录，测试应使用临时目录。
+`get_device_code()` 使用本机密钥获取设备码，进程内复用，不读取账号凭据。
+`heartbeat()` 在首次使用时自动获取设备码，未登录或解绑后仍可上报。Host 每 30 秒调度一次。
+`login()` 保存会话后尝试绑定本机。调用方读取 `LoginResult.binding` 判断绑定结果，失败可用 `bind_device()` 重试。
+`restore_session()` 只验证会话。重启、查询目录和上报心跳都不会自动重新绑定。
+`list_devices()` 按需读取所有分页，账号设备列表不在服务中缓存。
 初始化采用临时文件完整写入后原子发布且不覆盖已有文件；并发启动复用同一密钥，损坏或不可读时不重建。
 身份不随账号、服务地址、退出和解绑变化；新目录代表新身份。
 注册和心跳先请求 v2 设备挑战，核对固定协议域、设备码（心跳）、公钥与挑战 ID 后签名，不上传私钥。账号绑定使用带账号上下文的 v1 挑战，二者不能混用。
@@ -79,12 +80,11 @@ Linux 构建需要相应 libdbus 开发依赖，运行需要可用的 D-Bus / Se
 凭据服务不可用时返回错误，不自动写入明文文件。
 凭据以服务地址为作用域保存，包含 token、过期时间与用户资料，不保存密码或设备私钥。
 
-恢复会话先检查本地过期时间，再通过 `/auth/me` 验证。401 会清理会话和设备快照；
+恢复会话先检查本地过期时间，再通过 `/auth/me` 验证。账号 API 返回 401 时清理会话；
 普通 API 错误不会清除有效登录。登录前需要先退出已有会话，避免静默切换账号。
 退出成功后清理本地会话；网络故障时保留凭据，便于重试服务端撤销。
 登录后凭据保存失败会尝试撤销刚创建的服务端会话。
-`cached_devices()` 仅为内存快照，不表示实时在线状态，需调用 `refresh_devices()` 刷新。
-长期运行的宿主可使用 `reload_session()` 重新读取共享凭据、验证会话并清空旧设备快照；
+长期运行的宿主可用 `sync_session()` 检查共享凭据，仅在凭据变化时请求验证。
 `server_origin()` 返回当前账号服务的规范化 origin。Runtime 通过 [本地 IPC](../../apps/aidesk-runtime/IPC.md) 暴露账号和设备接口。
 
 HTTP 请求默认 15 秒超时，不自动重试或跟随重定向，响应最多 1 MiB。

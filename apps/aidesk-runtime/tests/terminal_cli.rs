@@ -52,8 +52,9 @@ fn business_commands_require_host_without_initializing_identity_or_prompting_for
         vec!["show-device", "0123456789"],
         vec!["rename-device", "0123456789", "--name", "New"],
         vec!["unbind-device", "0123456789"],
-        vec!["register-device", "--name", "Local"],
-        vec!["heartbeat", "0123456789", "--once"],
+        vec!["device-code"],
+        vec!["bind-device"],
+        vec!["heartbeat"],
         vec!["exec", "0123456789", "hostname"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))

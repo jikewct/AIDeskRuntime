@@ -129,39 +129,6 @@ impl DeviceIdentity {
         Ok(hex(&self.0.sign(message.as_bytes()).to_bytes()))
     }
 
-    pub fn sign_heartbeat_challenge(
-        &self,
-        user_id: &str,
-        device_code: &str,
-        challenge_id: &str,
-        message: &str,
-    ) -> Result<String, IdentityError> {
-        if user_id
-            .parse::<u64>()
-            .ok()
-            .filter(|id| *id > 0)
-            .map(|id| id.to_string())
-            .as_deref()
-            != Some(user_id)
-            || device_code.len() != 10
-            || !device_code.bytes().all(|b| b.is_ascii_digit())
-            || challenge_id.len() != 64
-            || !challenge_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(IdentityError::InvalidChallenge);
-        }
-        let expected = format!(
-            "aidesk/device-heartbeat/v1\n{challenge_id}\n{user_id}\n{device_code}\n{}",
-            self.endpoint_id()
-        );
-        if message != expected {
-            return Err(IdentityError::InvalidChallenge);
-        }
-        Ok(hex(&self.0.sign(message.as_bytes()).to_bytes()))
-    }
-
     /// This is deliberately not a general-purpose signing interface.
     pub fn sign_registration_challenge(
         &self,

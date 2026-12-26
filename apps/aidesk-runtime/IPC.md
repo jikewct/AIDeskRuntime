@@ -52,28 +52,28 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `runtime.info` | `{}` | API 版本、Runtime 版本、账号服务 origin、endpoint ID、支持的方法列表 |
 | `device.identity` | `{}` | 本机 `endpoint_id`、`key_path`，不含私钥 |
 | `auth.register` | `username`, `password` | 用户资料；注册后不会自动登录 |
-| `auth.login` | `username`, `password` | 用户资料；已有会话时要求先退出 |
+| `auth.login` | `username`, `password` | 返回 `user`、`device_bound` 和可空的 `binding_error`，已有会话时要求先退出 |
 | `auth.restore` | `{}` | `{ "authenticated": true/false, "user": 用户资料或 null }` |
 | `auth.me` | `{}` | 经账号服务验证的当前用户资料 |
 | `auth.logout` | `{}` | `null`；撤销当前会话并清理本地凭据 |
-| `device.register` | `name` | 无需登录，注册本机设备并获取设备码，不创建账号绑定 |
-| `device.bind` | `name` | 需要登录，绑定或更新当前账号的本机设备 |
-| `device.list` | `{}` | 当前账号完整设备列表，自动获取所有分页 |
+| `device.code` | `{}` | 无需登录，返回 `{ "device_code": "0123456789" }` |
+| `device.bind` | `{}` | 需要登录，绑定本机并返回设备资料 |
+| `device.list` | `{}` | 当前账号完整设备列表，自动获取所有分页，`is_current` 标识本机 |
 | `device.directory` | `{}` | `{ "user": 用户资料, "devices": 完整设备列表 }`，同一请求内读取，用于 lobby 账号设备目录 |
 | `device.get` | `device_code` | 设备资料 |
 | `device.rename` | `device_code`, `name` | 更新后的设备资料 |
 | `device.unbind` | `device_code` | `null`；解除账号绑定 |
-| `device.heartbeat` | `device_code` | 使用本机身份签名发送一次心跳，返回设备资料 |
+| `device.heartbeat` | `{}` | 使用本机身份签名发送一次心跳，返回设备资料 |
 | `device.heartbeat.status` | `{}` | 自动心跳的 `state`、`device_code`、`last_success_at`（Unix 秒或 null）、`error`（错误码或 null），无需登录 |
 
-`device.register` 和 `device.bind` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
+`device.code` 和 `device.bind` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
 签名接口只允许 DeviceService 的设备挑战流程，不提供通用签名。
 账号列表、详情、重命名、解绑和 `device.bind` 要求有效会话；设备注册、设备心跳和诊断不要求登录。
 `device.heartbeat` 只发送一次。拥有节点的 Runtime 启动后自动注册并立即发送设备心跳，
 成功后每 30 秒续期；临时错误按 5、10、20、40、60 秒退避重试，繁忙时 5 秒重试。
 自动调度随 host 停止而结束，附着大厅不另起任务。
-账号成员关系另行同步：登录后首次发现本机未绑定时自动绑定，已有绑定直接复用。
-绑定历史按账号服务、账号和身份持久化，已知设备被解绑后不自动恢复，可显式调用 `device.bind`。
+主动登录时尝试绑定本机，冲突时保留登录状态，可显式调用 `device.bind` 重试。
+Host 每 30 秒独立刷新账号成员关系，恢复会话和心跳不会触发绑定。
 `runtime.info` 的 `heartbeat` 字段返回心跳诊断。正常状态包括 `starting`、`online`、
 `busy`、`retrying`、`error`、`stopped`，不再以账号登录或绑定状态决定设备在线状态。
 `online` 表示最近一次自动心跳成功，设备当前在线状态应以服务端设备列表为准。
@@ -89,7 +89,7 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 大厅附着到已有 host 时，IPC 的账号地址以 host 为准。
 
 会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号操作
-重新读取并验证共享会话，识别另一终端的登录、退出及过期／撤销；请求不返回 access token。
+检查共享凭据和过期时间。凭据变更、`auth.restore` 和 `auth.me` 会调用服务端验证，账号 API 返回 401 时清除会话。IPC 不返回 access token。
 本机身份与登录账号无关，退出或解绑不会删除私钥。
 
 账号／设备操作串行执行，遇到正在处理的操作时立即返回 `busy`，不排队执行写操作。

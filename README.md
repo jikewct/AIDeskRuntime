@@ -11,7 +11,7 @@ Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/
 | `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
 | `apps/aidesk-relay` | 直接转调 rc-relay CLI 的中继入口 |
 | `crates/aidesk-rc` | RcService，使用 DeviceService 身份管理嵌入式 Node 启停 |
-| `crates/aidesk-device` | HTTP 账号客户端、DeviceService 和会话存储，详见 [客户端说明](crates/aidesk-device/README.md) |
+| `crates/aidesk-device` | HTTP 账号客户端、DeviceService 和会话存储，详见 [DeviceService 设计](docs/device-service.md) 和 [客户端说明](crates/aidesk-device/README.md) |
 | `tests/remote-control` | 独立 rc 兼容性测试包，其他第三方测试按项目另建目录 |
 | `third_party/remote-control` | rc fork 的 submodule，保留独立 workspace |
 

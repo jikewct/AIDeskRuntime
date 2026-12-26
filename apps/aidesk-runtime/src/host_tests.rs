@@ -15,8 +15,8 @@ async fn identity(path: &Path) -> Result<aidesk_device::LocalDeviceInfo> {
     )?;
     let client = AuthClient::new(ClientConfig::new("http://127.0.0.1:9"))?;
     DeviceService::with_data_dir(client, Arc::new(MemorySessionStore::default()), path)
-        .prepare_local_identity()
         .await
+        .map(|service| service.local_device_info())
         .map_err(Into::into)
 }
 

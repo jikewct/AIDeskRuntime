@@ -18,9 +18,9 @@ async fn device_service_initializes_offline_and_reuses_identity_after_logout_and
     let data_dir = root.path().join("runtime");
     let store = Arc::new(MemorySessionStore::default());
     let mut service =
-        DeviceService::with_data_dir(client("http://127.0.0.1:9")?, store.clone(), &data_dir);
-    ensure!(service.local_device_info().is_none());
-    let first = service.prepare_local_identity().await?;
+        DeviceService::with_data_dir(client("http://127.0.0.1:9")?, store.clone(), &data_dir)
+            .await?;
+    let first = service.local_device_info();
     ensure!(service.current_user().is_none());
     ensure!(first.key_path == data_dir.join("device.key"));
     let original = fs::read(&first.key_path)?;
@@ -34,21 +34,23 @@ async fn device_service_initializes_offline_and_reuses_identity_after_logout_and
         .collect();
     ensure!(first.endpoint_id == public_hex);
     service.logout().await?;
-    ensure!(service.prepare_local_identity().await? == first);
+    ensure!(service.local_device_info() == first);
     drop(service);
-    let mut restarted =
-        DeviceService::with_data_dir(client("https://other-server.example")?, store, &data_dir);
-    ensure!(restarted.prepare_local_identity().await? == first);
+    let restarted =
+        DeviceService::with_data_dir(client("https://other-server.example")?, store, &data_dir)
+            .await?;
+    ensure!(restarted.local_device_info() == first);
     ensure!(
         fs::read(&first.key_path)? == original,
         "identity changed across logout or server change"
     );
-    let mut other = DeviceService::with_data_dir(
+    let other = DeviceService::with_data_dir(
         client("http://127.0.0.1:9")?,
         Arc::new(MemorySessionStore::default()),
         root.path().join("other"),
-    );
-    ensure!(other.prepare_local_identity().await?.endpoint_id != first.endpoint_id);
+    )
+    .await?;
+    ensure!(other.local_device_info().endpoint_id != first.endpoint_id);
     Ok(())
 }
 

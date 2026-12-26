@@ -171,8 +171,9 @@ mod tests {
         let client = AuthClient::new(config)?;
         let store = Arc::new(MemorySessionStore::default());
         let dir = tempfile::tempdir()?;
-        let mut service = DeviceService::with_data_dir(client.clone(), store.clone(), dir.path());
-        let identity = service.prepare_local_identity().await?;
+        let service =
+            DeviceService::with_data_dir(client.clone(), store.clone(), dir.path()).await?;
+        let identity = service.local_device_info();
         let device = |id: u8| {
             json!({
                 "id":id.to_string(),"device_code":format!("{id:010}"),"endpoint_id":if id == 1 { identity.endpoint_id.clone() } else { format!("{id:02x}").repeat(32) },
@@ -193,7 +194,7 @@ mod tests {
                 json!({"devices":[device(2)],"next_cursor":null}).to_string(),
             ),
             (
-                "/api/v1/auth/me",
+                "/api/v1/devices?limit=100",
                 "401 Unauthorized",
                 json!({"error":{"code":"unauthorized"}}).to_string(),
             ),
@@ -222,7 +223,7 @@ mod tests {
             json!({"user":user,"access_token":"a".repeat(64),"expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600}),
         )?;
         store.save(client.server_origin(), &session)?;
-        let api = Arc::new(crate::device_api::DeviceApi::new(service)?);
+        let api = Arc::new(crate::device_api::DeviceApi::new(service));
         let ipc = crate::ipc::Server::start(
             Arc::new(|_| anyhow::bail!("unexpected rc request")),
             &identity.key_path,

@@ -89,14 +89,12 @@ export AIDESK_SERVER_URL='https://your-aidesk-server.example'
 # 在独立终端保持 host 运行，也可启动 desktop 构建的 lobby
 cargo run -p aidesk-runtime --locked -- host
 # 另一个终端可查询注册结果和手动诊断心跳
-cargo run -p aidesk-runtime --locked -- register-device --name '开发电脑'
-cargo run -p aidesk-runtime --locked -- heartbeat 0123456789
-# 单次验收
-cargo run -p aidesk-runtime --locked -- heartbeat 0123456789 --once
+cargo run -p aidesk-runtime --locked -- device-code
+cargo run -p aidesk-runtime --locked -- heartbeat
 ```
 
-将示例设备码替换为实际返回值。默认路径和 `--data-dir` 见 [Runtime 说明](../apps/aidesk-runtime/README.md)。
-持续模式立即发送首个心跳，此后每 30 秒发送，Ctrl-C / SIGTERM 结束。
+默认路径和 `--data-dir` 见 [Runtime 说明](../apps/aidesk-runtime/README.md)。
+Host 自动每 30 秒发送心跳，`heartbeat` 用于手动上报一次。
 网络错误、429 和服务端 5xx 自动重试，设备心跳只使用设备密钥，不依赖账号会话或绑定。
 账号登录用于绑定和管理设备，默认账号会话 24 小时到期后需要重新登录，但不影响设备心跳。
 在线表示设备进程最近报到，不保证已取得远控路由或控制授权。

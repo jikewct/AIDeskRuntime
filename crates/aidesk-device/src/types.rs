@@ -31,17 +31,19 @@ pub struct Device {
     pub last_seen_at: Option<String>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub is_current: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DeviceMetadata {
+pub(crate) struct DeviceMetadata {
     pub name: String,
     pub platform: String,
     pub runtime_version: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DevicePage {
+pub(crate) struct DevicePage {
     pub devices: Vec<Device>,
     pub next_cursor: Option<String>,
 }

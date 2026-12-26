@@ -1,15 +1,19 @@
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::DeviceIdentity;
+use crate::{
+    DeviceIdentity,
+    types::{DeviceMetadata, DevicePage},
+};
 use reqwest::{Method, StatusCode, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    Device, DeviceMetadata, DevicePage, Session, StorageError, User,
+    Device, Session, StorageError, User,
     types::{Challenge, LoginResponse},
 };
 
@@ -240,62 +244,38 @@ impl AuthClient {
             .await
     }
 
-    pub async fn register_device(
-        &self,
-        session: &Session,
-        identity: &DeviceIdentity,
-        metadata: &DeviceMetadata,
-    ) -> Result<Device, Error> {
-        let challenge: Challenge = self
-            .send(
-                Method::POST,
-                "api/v1/devices/challenges",
-                Some(json!({"endpoint_id":identity.endpoint_id()})),
-                Some(session),
-            )
-            .await?;
-        if challenge.expires_in == 0 {
-            return Err(Error::Protocol("challenge is already expired"));
-        }
-        let signature = identity.sign_registration_challenge(
-            &session.user.id,
-            &challenge.challenge_id,
-            &challenge.message,
-        )?;
-        let device: Device = self.send(Method::POST, "api/v1/devices/register", Some(json!({
-            "challenge_id":challenge.challenge_id,"signature":signature,
-            "name":metadata.name,"platform":metadata.platform,"runtime_version":metadata.runtime_version
-        })), Some(session)).await?;
-        validate_device(&device)?;
-        if device.endpoint_id != identity.endpoint_id() {
-            return Err(Error::Protocol("registered device identity mismatch"));
-        }
-        Ok(device)
-    }
-
-    /// Obtain a stable code using only possession of the device key.
-    pub async fn enroll_device(
+    /// Prove device ownership, optionally binding it to the signed-in user.
+    pub(crate) async fn enroll_device(
         &self,
         identity: &DeviceIdentity,
         metadata: &DeviceMetadata,
+        session: Option<&Session>,
     ) -> Result<Device, Error> {
         let challenge: Challenge = self
             .send(
                 Method::POST,
                 "api/v1/devices/challenges",
                 Some(json!({"endpoint_id": identity.endpoint_id()})),
-                None,
+                session,
             )
             .await?;
         if challenge.expires_in == 0 {
             return Err(Error::Protocol("challenge is already expired"));
         }
-        let signature =
-            identity.sign_device_challenge(None, &challenge.challenge_id, &challenge.message)?;
+        let signature = match session {
+            Some(s) => identity.sign_registration_challenge(
+                &s.user.id,
+                &challenge.challenge_id,
+                &challenge.message,
+            )?,
+            None => {
+                identity.sign_device_challenge(None, &challenge.challenge_id, &challenge.message)?
+            }
+        };
         let device: Device = self.send(
             Method::POST, "api/v1/devices/register",
             Some(json!({"challenge_id":challenge.challenge_id,"signature":signature,
-                "name":metadata.name,"platform":metadata.platform,"runtime_version":metadata.runtime_version})), None,
+                "name":metadata.name,"platform":metadata.platform,"runtime_version":metadata.runtime_version})), session,
         ).await?;
         validate_device(&device)?;
         if device.endpoint_id != identity.endpoint_id() {
@@ -304,6 +284,7 @@ impl AuthClient {
         Ok(device)
     }
 
+    /// Report presence using only the local key.
     pub async fn device_heartbeat(
         &self,
         code: &str,
@@ -341,28 +322,33 @@ impl AuthClient {
         Ok(device)
     }
 
-    pub async fn list_devices_page(
-        &self,
-        session: &Session,
-        after_id: Option<&str>,
-        limit: u32,
-    ) -> Result<DevicePage, Error> {
-        if !(1..=100).contains(&limit) {
-            return Err(Error::Configuration("page size must be 1-100"));
+    /// Read all account devices and reject duplicate or stalled pages.
+    pub async fn list_devices(&self, session: &Session) -> Result<Vec<Device>, Error> {
+        let mut devices = Vec::new();
+        let mut ids = HashSet::new();
+        let mut after = 0;
+        loop {
+            let mut path = String::from("api/v1/devices?limit=100");
+            if after != 0 {
+                path.push_str(&format!("&after_id={after}"));
+            }
+            let page: DevicePage = self.send(Method::GET, &path, None, Some(session)).await?;
+            for device in page.devices {
+                validate_device(&device)?;
+                if !ids.insert(device.id.clone()) {
+                    return Err(Error::Protocol("duplicate device in pagination"));
+                }
+                devices.push(device);
+            }
+            let Some(cursor) = page.next_cursor else {
+                return Ok(devices);
+            };
+            let next = validate_id(&cursor)?;
+            if next <= after {
+                return Err(Error::Protocol("pagination cursor did not advance"));
+            }
+            after = next;
         }
-        let mut path = format!("api/v1/devices?limit={limit}");
-        if let Some(id) = after_id {
-            validate_id(id)?;
-            path.push_str(&format!("&after_id={id}"));
-        }
-        let page: DevicePage = self.send(Method::GET, &path, None, Some(session)).await?;
-        for device in &page.devices {
-            validate_device(device)?;
-        }
-        if let Some(cursor) = &page.next_cursor {
-            validate_id(cursor)?;
-        }
-        Ok(page)
     }
 
     pub async fn device(&self, session: &Session, code: &str) -> Result<Device, Error> {
@@ -413,45 +399,6 @@ impl AuthClient {
             Some(session),
         )
         .await
-    }
-
-    pub async fn heartbeat(
-        &self,
-        session: &Session,
-        code: &str,
-        identity: &DeviceIdentity,
-    ) -> Result<Device, Error> {
-        validate_code(code)?;
-        let challenge: Challenge = self
-            .send(
-                Method::POST,
-                &format!("api/v1/devices/{code}/heartbeat/challenges"),
-                None,
-                Some(session),
-            )
-            .await?;
-        if challenge.expires_in == 0 {
-            return Err(Error::Protocol("challenge is already expired"));
-        }
-        let signature = identity.sign_heartbeat_challenge(
-            &session.user.id,
-            code,
-            &challenge.challenge_id,
-            &challenge.message,
-        )?;
-        let device: Device = self
-            .send(
-                Method::POST,
-                &format!("api/v1/devices/{code}/heartbeat"),
-                Some(json!({"challenge_id":challenge.challenge_id,"signature":signature})),
-                Some(session),
-            )
-            .await?;
-        validate_device(&device)?;
-        if device.device_code != code || device.endpoint_id != identity.endpoint_id() {
-            return Err(Error::Protocol("heartbeat device identity mismatch"));
-        }
-        Ok(device)
     }
 }
 

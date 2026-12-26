@@ -148,12 +148,12 @@ mod tests {
                 .build()?,
         );
         let client = AuthClient::new(ClientConfig::new("http://127.0.0.1:9"))?;
-        let mut service = DeviceService::with_data_dir(
+        let service = runtime.block_on(DeviceService::with_data_dir(
             client,
             Arc::new(MemorySessionStore::default()),
             dir.path(),
-        );
-        let identity = runtime.block_on(service.prepare_local_identity())?;
+        ))?;
+        let identity = service.local_device_info();
         Ok((dir, runtime, identity))
     }
 

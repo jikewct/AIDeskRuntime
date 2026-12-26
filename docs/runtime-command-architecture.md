@@ -97,23 +97,24 @@ rc 文本请求如 `snapshot`、`dial\t<endpoint_id>`、`proof\t…`、`term-pro
 main::run → RuntimeClient → JSON IPC → DeviceApi → DeviceService → AuthClient → HTTP API
 ```
 
-除账号注册外，业务执行通常先恢复、校验已有会话，因此表中业务请求之外可能还有 `GET /auth/me`。
+首次恢复、共享凭据变更及显式验证时访问 `GET /auth/me`。设备码和心跳不读取账号会话。
 
 | CLI 命令 | JSON 方法 / 适配入口 | 后续调用 |
 | --- | --- | --- |
-| `identity` | 不走 IPC；`prepare_local_identity` | 读取或创建本机 `device.key`，返回身份 |
+| `identity` | 不走 IPC；`DeviceService::new` | 读取或创建本机 `device.key`，返回身份 |
 | `host [--allow ID]` | `Host::start_with_allowed` | 初始化身份 → 启动 Node → 发布 IPC → 启动心跳 |
 | `lobby` | 附着或自建 Host；`device.directory` + rc 文本接口 | 账号目录刷新、rc 快照和操作 |
-| `register-account --username …` | `auth.register` → `register_account` | `POST /auth/register` |
-| `login --username …` | `auth.login` → `login` | `POST /auth/login` |
+| `register-account --username …` | `auth.register` → `register` | `POST /auth/register` |
+| `login --username …` | `auth.login` → `login` | `POST /auth/login`，保存会话并尝试绑定本机 |
 | `me` | `auth.me` → 校验后读取当前账号 | `GET /auth/me` |
 | `logout` | `auth.logout` → `logout` | `POST /auth/logout` |
-| `devices` | `device.list` → `refresh_devices` | `GET /devices`，聚合分页 |
-| `register-device --name …` | `device.register` → `register_local_device` | `POST /devices/challenges` → 本机签名 → `POST /devices/register` |
+| `devices` | `device.list` → `list_devices` | `GET /devices`，聚合分页 |
+| `device-code` | `device.code` → `get_device_code` | `POST /devices/challenges` → 本机签名 → `POST /devices/register` |
+| `bind-device` | `device.bind` → `bind_device` | 携带账号凭据完成本机挑战并绑定 |
 | `show-device <code>` | `device.get` → `device` | `GET /devices/{code}` |
 | `rename-device <code> --name …` | `device.rename` → `rename_device` | `PATCH /devices/{code}` |
 | `unbind-device <code>` | `device.unbind` → `unbind_device` | `DELETE /devices/{code}/binding` |
-| `heartbeat <code> [--once]` | `device.heartbeat` → `heartbeat` | 心跳挑战 → 签名 → 心跳提交；未指定 once 时 CLI 每 30 秒重复 |
+| `heartbeat` | `device.heartbeat` → `heartbeat` | 心跳挑战 → 签名 → 心跳提交；Host 每 30 秒另行自动上报 |
 | `exec <code> …` | 先 `device.get`，后 `CommandClient::exec` | `embedded::exec` → `rc/term/1`，优先 Node 连接池 |
 | `shell <code>` | 先 `device.get`，后 `CommandClient::shell` | `embedded::shell` → 独立 QUIC `rc/term/1` → 远端 PTY |
 | `cp <本地路径> <code:path>` 或反向 | 先 `device.get`，后 `CommandClient::copy` | `embedded::copy` → `rc/term/1` 的 Put/Get，优先连接池 |
@@ -140,13 +141,14 @@ main::run → RuntimeClient → JSON IPC → DeviceApi → DeviceService → Aut
 | `auth.logout` | `{}` | 退出 |
 | `auth.restore` | `{}` | 恢复并验证会话，无独立公开 CLI |
 | `auth.me` | `{}` | 当前账号 |
-| `device.register` | `{name}` | 注册本机，平台与版本由 Host 提供 |
+| `device.code` | `{}` | 获取本机设备码 |
+| `device.bind` | `{}` | 手动绑定本机 |
 | `device.list` | `{}` | 账号设备列表 |
 | `device.directory` | `{}` | 一起返回 user 与 devices，供 Lobby 使用 |
 | `device.get` | `{device_code}` | 设备详情与 endpoint_id |
 | `device.rename` | `{device_code,name}` | 重命名 |
 | `device.unbind` | `{device_code}` | 解绑 |
-| `device.heartbeat` | `{device_code}` | 本机身份签名心跳 |
+| `device.heartbeat` | `{}` | 本机身份签名心跳 |
 | `device.heartbeat.status` | `{}` | 自动心跳诊断，无独立公开 CLI |
 
 `runtime.info`、`device.identity`、`device.heartbeat.status` 直接本地读取，不访问账号 HTTP API。

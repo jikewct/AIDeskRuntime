@@ -31,7 +31,7 @@ fn cli_initializes_identity_without_login_or_key_argument_and_preserves_it() -> 
     let second: serde_json::Value = serde_json::from_slice(&second.stdout)?;
     ensure!(first == second && first["endpoint_id"].as_str().is_some_and(|s| s.len() == 64));
     ensure!(fs::read(dir.path().join("device.key"))?.len() == 32);
-    for subcommand in ["register-device", "heartbeat"] {
+    for subcommand in ["device-code", "bind-device", "heartbeat"] {
         let help = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
             .args([subcommand, "--help"])
             .output()?;
