@@ -98,6 +98,11 @@ async fn exercise(pool: MySqlPool, _: String) -> Result<()> {
         let second_device = second.bind_device().await?;
         ensure!(second_device.endpoint_id != identity.endpoint_id);
         ensure!(alice.list_devices().await?.len() == 2);
+        // A second device can rename this one while its local name is stale.
+        second.rename_device(&registered.device_code, "远程改名").await?;
+        ensure!(alice.bind_device().await?.name == "远程改名");
+        ensure!(alice.local_device().context("missing local device")?.name == "远程改名");
+        ensure!(second.device(&registered.device_code).await?.name == "远程改名");
         let online = alice.heartbeat().await?;
         ensure!(online.online && online.last_seen_at.is_some());
         ensure!(alice.list_devices().await?.iter().find(|d| d.device_code == registered.device_code).context("missing device")?.online);

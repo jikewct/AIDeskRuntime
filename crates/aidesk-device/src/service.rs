@@ -252,6 +252,9 @@ impl DeviceService {
             self.local_device = None;
             return Err(Error::Protocol("bound device code mismatch"));
         }
+        if let Some(local) = &mut self.local_device {
+            local.name.clone_from(&device.name);
+        }
         Ok(device)
     }
 

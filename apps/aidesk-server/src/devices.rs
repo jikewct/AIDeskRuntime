@@ -301,10 +301,8 @@ async fn register(
             }
         }
     }
-    // Anonymous re-enrollment must preserve an owner's chosen device name.
-    sqlx::query("UPDATE devices SET name = IF(? IS NULL, name, ?), platform = ?, runtime_version = ? WHERE id = ?")
-        .bind(user)
-        .bind(name)
+    // Only initial registration and explicit renames set the display name.
+    sqlx::query("UPDATE devices SET platform = ?, runtime_version = ? WHERE id = ?")
         .bind(platform)
         .bind(version)
         .bind(device_id)
