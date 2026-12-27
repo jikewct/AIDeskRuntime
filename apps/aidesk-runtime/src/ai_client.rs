@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Codex,
@@ -27,11 +27,43 @@ pub struct ProviderInfo {
     pub auth_state: String,
     pub capabilities: Vec<String>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub is_default: bool,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelList {
+    pub provider: Provider,
+    pub models: Vec<ModelInfo>,
+    pub source: String,
+    pub cached: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfig {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+/// Outer None preserves the field, Some(None) clears it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Option<String>>,
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct SendOptions {
     pub turn_id: Uuid,
     pub provider: Option<Provider>,
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 impl Default for SendOptions {
     fn default() -> Self {
@@ -39,6 +71,7 @@ impl Default for SendOptions {
             turn_id: Uuid::new_v4(),
             provider: None,
             model: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -58,6 +91,8 @@ pub struct Turn {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiStatus {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub provider: Option<Provider>,
     pub active_turn_id: Option<Uuid>,
     pub last_turn_id: Option<Uuid>,
@@ -85,6 +120,10 @@ pub struct AiEvent {
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<AiConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +184,12 @@ impl<'a> AiClient<'a> {
         }
     }
     async fn call<T: DeserializeOwned>(&self, method: &str, mut params: Value) -> Result<T> {
+        let target = crate::ai_subscription::Target::new(self.code, self.expected);
+        if let Some(connection) = self.client.connections.current(&target).await {
+            return Ok(serde_json::from_value(
+                connection.call(method, params).await?,
+            )?);
+        }
         if let Some(code) = self.code {
             params["device_code"] = json!(code);
         }
@@ -153,15 +198,32 @@ impl<'a> AiClient<'a> {
         }
         self.client.request(method, params).await
     }
+    pub async fn models(&self, provider: Provider, refresh: bool) -> Result<ModelList> {
+        self.call("ai.models", json!({"provider":provider,"refresh":refresh}))
+            .await
+    }
     pub async fn providers(&self) -> Result<Vec<ProviderInfo>> {
         self.call("ai.providers", json!({})).await
     }
 }
 impl Chat<'_> {
+    pub async fn subscribe(&self, after_seq: u64) -> Result<crate::AiSubscription> {
+        crate::AiSubscription::new(
+            self.ai.client.clone(),
+            crate::ai_subscription::Target::new(self.ai.code, self.ai.expected),
+            self.project,
+            self.session,
+            after_seq,
+        )
+        .await
+    }
     async fn call<T: DeserializeOwned>(&self, method: &str, mut params: Value) -> Result<T> {
         params["project_id"] = json!(self.project);
         params["session_id"] = json!(self.session);
         self.ai.call(method, params).await
+    }
+    pub async fn configure(&self, patch: ConfigPatch) -> Result<AiConfig> {
+        self.call("ai.configure", json!(patch)).await
     }
     pub async fn send(&self, text: &str, options: SendOptions) -> Result<Turn> {
         let mut params = json!(options);

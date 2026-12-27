@@ -28,6 +28,8 @@ pub struct AiSession {
     pub project_id: String,
     pub title: String,
     pub updated_at: u64,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,6 +130,8 @@ fn session(row: &Row<'_>) -> rusqlite::Result<AiSession> {
         project_id: row.get(1)?,
         title: row.get(2)?,
         updated_at: row.get(3)?,
+        model: row.get(4)?,
+        reasoning_effort: row.get(5)?,
     })
 }
 
@@ -204,6 +208,8 @@ fn apply(db: &mut Connection, op: Operation) -> Result<Value> {
                 project_id,
                 title: label(title.unwrap_or_else(|| "新会话".into()))?,
                 updated_at: now(),
+                model: None,
+                reasoning_effort: None,
             };
             let tx = db.transaction()?;
             tx.execute(
@@ -223,7 +229,7 @@ fn apply(db: &mut Connection, op: Operation) -> Result<Value> {
         ListSessions { project_id } => {
             get_project(db, &project_id)?;
             let mut stmt = db.prepare(
-                "SELECT id,project_id,title,updated_at FROM ai_sessions
+                "SELECT id,project_id,title,updated_at,model,reasoning_effort FROM ai_sessions
                  WHERE project_id=? AND hidden=0 ORDER BY activity_order DESC",
             )?;
             Ok(json!(
@@ -238,7 +244,7 @@ fn apply(db: &mut Connection, op: Operation) -> Result<Value> {
             get_project(db, &project_id)?;
             let item = db
                 .query_row(
-                    "SELECT id,project_id,title,updated_at FROM ai_sessions
+                    "SELECT id,project_id,title,updated_at,model,reasoning_effort FROM ai_sessions
                  WHERE project_id=? AND id=? AND hidden=0",
                     params![project_id, session_id],
                     session,
@@ -257,7 +263,7 @@ fn apply(db: &mut Connection, op: Operation) -> Result<Value> {
                 "UPDATE ai_sessions SET title=?1,updated_at=?2,
                  activity_order=(SELECT coalesce(max(activity_order),0)+1
                                  FROM ai_sessions WHERE project_id=?3)
-                 WHERE project_id=?3 AND id=?4 AND hidden=0 RETURNING id,project_id,title,updated_at",
+                 WHERE project_id=?3 AND id=?4 AND hidden=0 RETURNING id,project_id,title,updated_at,model,reasoning_effort",
                 params![label(title)?, now(), project_id, session_id],
                 session,
             ).optional()?.ok_or_else(missing)?;

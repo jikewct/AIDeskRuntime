@@ -7,7 +7,7 @@ Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/
 
 | 路径 | 用途 |
 | --- | --- |
-| `apps/aidesk-runtime` | 设备端 Runtime 入口，见 [ProjectService 设计](docs/project-service.md) 和 [AIService 方案](docs/ai-service.md) |
+| `apps/aidesk-runtime` | 设备端 Runtime 入口，见 [ProjectService 设计](docs/project-service.md)、[AIService 现状](docs/ai-service.md) 和 [V2 接口草案](docs/ai-service/README.md) |
 | `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
 | `apps/aidesk-relay` | 直接转调 rc-relay CLI 的中继入口 |
 | `crates/aidesk-rc` | RcService，使用 DeviceService 身份管理嵌入式 Node 启停 |

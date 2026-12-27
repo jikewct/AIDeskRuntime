@@ -68,6 +68,7 @@ impl std::error::Error for RemoteError {}
 
 #[derive(Clone)]
 pub struct RuntimeClient {
+    pub(crate) connections: crate::ai_subscription::Connections,
     ipc: ipc::Client,
     identity: LocalDeviceInfo,
     origin: String,
@@ -102,6 +103,7 @@ impl RuntimeClient {
         let origin = info.server_origin;
         Ok(Self {
             ipc,
+            connections: Default::default(),
             identity,
             origin,
         })

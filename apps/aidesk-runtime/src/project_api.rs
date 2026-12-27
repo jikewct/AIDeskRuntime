@@ -42,7 +42,7 @@ impl RuntimeApi {
             let operation =
                 serde_json::from_value(body).map_err(|_| ai_service::error("invalid_params"))?;
             if code.is_none() {
-                return self.ai.execute(operation, false).await;
+                return self.ai.execute(operation, None).await;
             }
             serde_json::to_vec(&AiWire {
                 ai_version: 1,
@@ -62,10 +62,10 @@ impl RuntimeApi {
         let code = code.as_str().ok_or_else(invalid)?;
         validate_code(code)?;
         let target = self.devices.resolve_endpoint(code.to_owned()).await?;
-        if let Some(expected) = expected {
-            if expected.as_str().ok_or_else(invalid)? != target {
-                return Err(ApiError::new("conflict", "Device identity changed"));
-            }
+        if let Some(expected) = expected
+            && expected.as_str().ok_or_else(invalid)? != target
+        {
+            return Err(ApiError::new("conflict", "Device identity changed"));
         }
         if target == self.devices.identity().endpoint_id {
             return Err(invalid());
@@ -128,6 +128,7 @@ pub(crate) async fn receive(
     service: Option<&Arc<RuntimeApi>>,
     allowed: bool,
     allow_ai: bool,
+    peer: String,
     bytes: Vec<u8>,
 ) -> Vec<u8> {
     let result = async {
@@ -142,7 +143,10 @@ pub(crate) async fn receive(
             if wire.ai_version != 1 {
                 return Err(ai_service::error("unsupported_version"));
             }
-            return service.ai.execute(wire.operation, true).await;
+            return service
+                .ai
+                .execute(wire.operation, Some(Arc::from(peer)))
+                .await;
         }
         let op: Operation = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         service.projects.execute(op).await

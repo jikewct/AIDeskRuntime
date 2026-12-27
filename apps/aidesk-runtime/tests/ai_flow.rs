@@ -1,7 +1,7 @@
 mod common;
 #[path = "common/pair.rs"]
 mod pairing;
-use aidesk_runtime::{Chat, Host, Provider, RemoteError, RuntimeClient, SendOptions};
+use aidesk_runtime::{Chat, ConfigPatch, Host, Provider, RemoteError, RuntimeClient, SendOptions};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{env, fs, io::Read, process::Command, time::Duration};
@@ -13,6 +13,10 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("app-server") => fake_codex(),
         Some("-p") => fake_claude(&args),
+        Some("--help") => {
+            println!("--effort <level> low high");
+            Ok(())
+        }
         Some("--version") => {
             println!("fixture 1.0");
             Ok(())
@@ -44,37 +48,101 @@ fn send(v: Value) {
     println!("{v}")
 }
 fn fake_codex() -> Result<()> {
-    ensure!(std::path::Path::new(".ai/sessions").is_dir());
     ensure!(receive()?["method"] == "initialize");
     send(json!({"id":1,"result":{}}));
     ensure!(receive()?["method"] == "initialized");
-    let start = receive()?;
-    ensure!(start["params"]["sandbox"] == "read-only");
-    let resume = start["method"] == "thread/resume";
-    if resume {
-        ensure!(start["params"]["threadId"] == "native")
+    let mut threads = std::collections::HashMap::<String, (String, bool)>::new();
+    loop {
+        let req = receive()?;
+        let id = &req["id"];
+        let params = &req["params"];
+        match req["method"].as_str().unwrap() {
+            "model/list" if params["cursor"].is_null() => send(
+                json!({"id":id,"result":{"data":[{"id":"one","model":"fixture","displayName":"Fixture","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}],"defaultReasoningEffort":"low"}],"nextCursor":"more"}}),
+            ),
+            "model/list" => {
+                ensure!(params["cursor"] == "more");
+                send(json!({"id":id,"result":{"data":[{"id":"two"}]}}));
+            }
+            "thread/start" | "thread/resume" => {
+                let root = params["cwd"].as_str().unwrap();
+                ensure!(std::path::Path::new(root).join(".ai/sessions").is_dir());
+                ensure!(params["sandbox"] == "read-only");
+                let resume = req["method"] == "thread/resume";
+                let tid = params["threadId"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                ensure!(
+                    threads.insert(tid.clone(), (root.into(), resume)).is_none(),
+                    "redundant resume"
+                );
+                send(json!({"id":id,"result":{"thread":{"id":tid},"model":"fixture"}}));
+            }
+            "turn/start" | "turn/interrupt" => {
+                let tid = params["threadId"].as_str().unwrap();
+                let (root, continued) = threads.get_mut(tid).unwrap();
+                let turn = params["turnId"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if req["method"] == "turn/interrupt" {
+                    fs::write(std::path::Path::new(root).join("interrupted"), "ok")?;
+                    send(json!({"id":id,"result":{}}));
+                } else {
+                    ensure!(params["cwd"] == root.as_str());
+                    let text = params["input"][0]["text"].as_str().unwrap();
+                    if text == "crash" {
+                        return Ok(());
+                    }
+                    if text == "hello" || text == "again" {
+                        ensure!(params["model"] == "fixture");
+                        ensure!(params["effort"] == if text == "hello" { "high" } else { "low" });
+                    }
+                    let answer = if text == "pid" {
+                        std::process::id().to_string()
+                    } else if *continued {
+                        "continued".into()
+                    } else {
+                        "first".into()
+                    };
+                    *continued = true;
+                    if text != "wait" {
+                        // A legal early notification must survive RPC response routing.
+                        send(
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":tid,"turnId":turn,"itemId":"one","delta":answer}}),
+                        );
+                    }
+                    send(json!({"id":id,"result":{"turn":{"id":turn}}}));
+                    if text == "wait" {
+                        continue;
+                    }
+                }
+                send(
+                    json!({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":turn,"status":"completed"}}}),
+                );
+            }
+            _ => anyhow::bail!("unexpected RPC"),
+        }
     }
-    send(json!({"id":2,"result":{"thread":{"id":"native"},"model":"fixture"}}));
-    let turn = receive()?;
-    ensure!(turn["method"] == "turn/start");
-    let text = turn["params"]["input"][0]["text"].as_str().unwrap();
-    send(json!({"id":3,"result":{"turn":{"id":"turn"}}}));
-    if text == "wait" {
-        ensure!(receive()?["method"] == "turn/interrupt");
-        fs::write("interrupted", "ok")?;
-    } else {
-        send(
-            json!({"method":"item/agentMessage/delta","params":{"threadId":"native","turnId":"turn","itemId":"one","delta":if resume{"continued"}else{"first"}}}),
-        );
-    }
-    send(
-        json!({"method":"turn/completed","params":{"threadId":"native","turn":{"id":"turn","status":"completed"}}}),
-    );
-    Ok(())
 }
 fn fake_claude(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--input-format") {
+        ensure!(receive()?["request"]["subtype"] == "initialize");
+        send(
+            json!({"type":"control_response","response":{"request_id":"models","response":{"models":[{"value":"fixture","supportedEffortLevels":["low","high"]}]}}}),
+        );
+        return Ok(());
+    }
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
+    if text == "hello" || text == "again" {
+        ensure!(args.windows(2).any(|a| a == ["--model", "fixture"]));
+        ensure!(
+            args.windows(2)
+                .any(|a| a == ["--effort", if text == "hello" { "high" } else { "low" }])
+        );
+    }
     let i = args
         .iter()
         .position(|v| v == "--session-id" || v == "--resume")
@@ -123,6 +191,26 @@ async fn consume(
         }
     }
 }
+async fn stream_body(
+    stream: &mut aidesk_runtime::AiSubscription,
+    id: uuid::Uuid,
+    end: &str,
+) -> Result<String> {
+    let mut body = String::new();
+    loop {
+        let e = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+            .await??
+            .unwrap();
+        assert_eq!(e.turn_id, id);
+        if e.kind == "assistant.delta" {
+            body.push_str(e.text.as_deref().unwrap())
+        }
+        if e.terminal() {
+            assert_eq!(e.kind, end, "{e:?}");
+            return Ok(body);
+        }
+    }
+}
 async fn exercise() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let target = dir.path().join("host");
@@ -139,13 +227,140 @@ async fn exercise() -> Result<()> {
             .iter()
             .all(|p| p.version.as_deref() == Some("1.0"))
     );
+    let second_root = dir.path().join("second");
+    fs::create_dir(&second_root)?;
+    let p2 = projects.open(second_root.to_str().unwrap()).await?;
+    let sa = projects.create_session(&p.id, None).await?;
+    let sb = projects.create_session(&p2.id, None).await?;
+    let a = ai.session(&p.id, &sa.id);
+    let b = ai.session(&p2.id, &sb.id);
+    let mut first = a.subscribe(0).await?;
+    let mut second = b.subscribe(0).await?;
+    let viewer = RuntimeClient::connect(Some(&target)).await?;
+    let mut mirror = viewer.ai(None).session(&p.id, &sa.id).subscribe(0).await?;
+    let (ra, rb) = tokio::join!(
+        a.send("pid", SendOptions::new(Provider::Codex)),
+        b.send("pid", SendOptions::new(Provider::Codex))
+    );
+    let (ta, tb) = (ra?, rb?);
+    let pid = stream_body(&mut first, ta.turn_id, "turn.completed").await?;
+    assert!(!pid.is_empty());
+    assert_eq!(
+        pid,
+        stream_body(&mut second, tb.turn_id, "turn.completed").await?
+    );
+    assert_eq!(
+        pid,
+        stream_body(&mut mirror, ta.turn_id, "turn.completed").await?
+    );
+    mirror.unsubscribe().await?;
+    assert_eq!(
+        code(a.subscribe(u64::MAX).await.err().unwrap()),
+        "invalid_params"
+    );
+    b.configure(ConfigPatch {
+        model: Some(Some("fixture".into())),
+        reasoning_effort: None,
+    })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let aidesk_runtime::AiStreamEvent::Status(s) = second.next().await?
+                && s.model.as_deref() == Some("fixture")
+            {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    // Deliberately leave a subscriber idle past its 256-frame buffer.
+    let slow_session = projects.create_session(&p.id, None).await?;
+    let slow_chat = ai.session(&p.id, &slow_session.id);
+    let slow_turn = uuid::Uuid::new_v4();
+    let mut history = String::new();
+    for seq in 1..=320 {
+        let kind = match seq {
+            1 => "turn.accepted",
+            320 => "turn.completed",
+            _ => "assistant.delta",
+        };
+        let event = json!({"seq":seq,"turn_id":slow_turn,"ts":5,"v":1,"type":kind,"text":"x"});
+        history.push_str(&format!("{event}\n"));
+    }
+    fs::write(
+        root.join(format!(".ai/sessions/{}.jsonl", slow_session.id)),
+        history,
+    )?;
+    let mut slow = slow_chat.subscribe(0).await?;
+    let hold = a.send("wait", SendOptions::default()).await?;
+    while first.recv().await?.unwrap().kind != "turn.started" {}
+    for _ in 0..10 {
+        let t = b.send("pid", SendOptions::default()).await?;
+        assert_eq!(
+            pid,
+            stream_body(&mut second, t.turn_id, "turn.completed").await?
+        );
+    }
+    assert_eq!(
+        stream_body(&mut slow, slow_turn, "turn.completed").await?,
+        "x".repeat(318)
+    );
+    drop(slow);
+    let other_hold = b.send("wait", SendOptions::default()).await?;
+    while second.recv().await?.unwrap().kind != "turn.started" {}
+    a.cancel(&hold.turn_id).await?;
+    stream_body(&mut first, hold.turn_id, "turn.cancelled").await?;
+    assert_eq!(b.status().await?.active_turn_id, Some(other_hold.turn_id));
+    b.cancel(&other_hold.turn_id).await?;
+    stream_body(&mut second, other_hold.turn_id, "turn.cancelled").await?;
+    let cursor = b.status().await?.last_seq;
+    drop(second);
+    let crash = b.send("crash", SendOptions::default()).await?;
+    let mut replay = b.subscribe(cursor).await?;
+    stream_body(&mut replay, crash.turn_id, "turn.failed").await?;
+    let recovered = b.send("pid", SendOptions::default()).await?;
+    assert_ne!(
+        pid,
+        stream_body(&mut replay, recovered.turn_id, "turn.completed").await?
+    );
+    // Keep this subscription alive across a Host restart and IPC token change.
+    drop(first);
     let mut sessions = Vec::new();
     for kind in [Provider::Codex, Provider::ClaudeCode] {
         let s = projects.create_session(&p.id, None).await?;
         let chat = ai.session(&p.id, &s.id);
         assert_eq!(chat.status().await?.state, "idle");
+        let list = ai.models(kind, false).await?;
+        assert_eq!(list.source, "provider");
+        assert!(!list.cached);
+        assert_eq!(list.models[0].reasoning_efforts, ["low", "high"]);
+        if kind == Provider::Codex {
+            assert_eq!(list.models.len(), 2);
+        }
+        assert!(ai.models(kind, false).await?.cached);
+        assert!(!ai.models(kind, true).await?.cached);
+        chat.configure(ConfigPatch {
+            model: Some(Some("fixture".into())),
+            reasoning_effort: Some(Some("high".into())),
+        })
+        .await?;
         let opts = SendOptions::new(kind);
         let first = chat.send("hello", opts.clone()).await?;
+        chat.configure(ConfigPatch {
+            model: None,
+            reasoning_effort: Some(Some("low".into())),
+        })
+        .await?;
+        assert_eq!(
+            projects.get_session(&p.id, &s.id).await?.model.as_deref(),
+            Some("fixture")
+        );
+        let mut conflict = opts.clone();
+        conflict.reasoning_effort = Some("low".into());
+        assert_eq!(
+            code(chat.send("hello", conflict).await.unwrap_err()),
+            "conflict"
+        );
         assert_eq!(
             chat.send("hello", opts.clone()).await?.turn_id,
             first.turn_id
@@ -162,6 +377,27 @@ async fn exercise() -> Result<()> {
         assert_eq!(
             code(chat.events(0, 5001).await.unwrap_err()),
             "invalid_params"
+        );
+        let invalid = ConfigPatch {
+            model: None,
+            reasoning_effort: Some(Some("bogus".into())),
+        };
+        assert_eq!(
+            code(chat.configure(invalid).await.unwrap_err()),
+            "invalid_params"
+        );
+        let cursor = chat.status().await?.last_seq;
+        let temporary = SendOptions {
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        let turn = chat.send("override", temporary).await?;
+        consume(&chat, turn.turn_id, cursor, "turn.completed").await?;
+        let page = chat.events(cursor, 0).await?;
+        assert_eq!(page.events[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            chat.status().await?.reasoning_effort.as_deref(),
+            Some("low")
         );
         let other = if kind == Provider::Codex {
             Provider::ClaudeCode
@@ -185,9 +421,20 @@ async fn exercise() -> Result<()> {
     let host = Host::start(common::service(&target).await?, &[]).await?;
     let client = RuntimeClient::connect(Some(&target)).await?;
     let ai = client.ai(None);
+    let after_restart = ai
+        .session(&p2.id, &sb.id)
+        .send("pid", SendOptions::default())
+        .await?;
+    let body = stream_body(&mut replay, after_restart.turn_id, "turn.completed").await?;
+    assert!(!body.is_empty());
+    drop(replay);
     for (id, kind) in &sessions {
         let chat = ai.session(&p.id, id);
         let cursor = chat.status().await?.last_seq;
+        assert_eq!(
+            chat.status().await?.reasoning_effort.as_deref(),
+            Some("low")
+        );
         let next = chat.send("again", SendOptions::default()).await?;
         assert_eq!(
             consume(&chat, next.turn_id, cursor, "turn.completed").await?,
@@ -233,7 +480,45 @@ async fn exercise() -> Result<()> {
         serde_json::from_slice::<Value>(&cli.stdout)?["state"],
         "cancelled"
     );
+    let output = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+        .arg("--data-dir")
+        .arg(&target)
+        .args(["ai", "models", "--provider", "codex", "--refresh"])
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["models"][0]["id"],
+        "fixture"
+    );
     let projects = client.projects(None);
+    let extra = projects.create_session(&p.id, None).await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"))
+        .arg("--data-dir")
+        .arg(&target)
+        .args([
+            "ai",
+            "configure",
+            &p.id,
+            &extra.id,
+            "--model",
+            "fixture",
+            "--reasoning-effort",
+            "high",
+        ])
+        .output()?;
+    assert!(output.status.success());
+    let extra_chat = ai.session(&p.id, &extra.id);
+    assert_eq!(
+        extra_chat.status().await?.reasoning_effort.as_deref(),
+        Some("high")
+    );
+    let switched = extra_chat
+        .configure(ConfigPatch {
+            model: Some(Some("other".into())),
+            reasoning_effort: None,
+        })
+        .await?;
+    assert_eq!(switched.reasoning_effort, None);
     let broken = projects.create_session(&p.id, None).await?;
     let path = root.join(format!(".ai/sessions/{}.jsonl", broken.id));
     fs::write(&path, b"not-json\n")?;
@@ -285,7 +570,39 @@ async fn exercise() -> Result<()> {
         .expect_endpoint(&identity.endpoint_id);
     let chat = ai.session(&p.id, &sessions[0].0);
     let cursor = chat.status().await?.last_seq;
+    assert!(!ai.models(Provider::Codex, false).await?.cached);
+    assert_eq!(
+        code(ai.models(Provider::ClaudeCode, false).await.unwrap_err()),
+        "forbidden"
+    );
+    let config = chat
+        .configure(ConfigPatch {
+            model: None,
+            reasoning_effort: Some(None),
+        })
+        .await?;
+    assert_eq!(config.model.as_deref(), Some("fixture"));
+    assert_eq!(config.reasoning_effort, None);
+    let mut remote_feed = chat.subscribe(cursor).await?;
+    let wrong = remote
+        .ai(Some(pairing::CODE))
+        .expect_endpoint(&cid.endpoint_id);
+    assert_eq!(
+        code(
+            wrong
+                .session(&p.id, &sessions[0].0)
+                .subscribe(cursor)
+                .await
+                .err()
+                .unwrap()
+        ),
+        "conflict"
+    );
     let turn = chat.send("remote", SendOptions::default()).await?;
+    assert_eq!(
+        stream_body(&mut remote_feed, turn.turn_id, "turn.completed").await?,
+        "continued"
+    );
     assert_eq!(
         consume(&chat, turn.turn_id, cursor, "turn.completed").await?,
         "continued"

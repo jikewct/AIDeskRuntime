@@ -16,7 +16,9 @@ CREATE TABLE ai_sessions (
     hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0,1)),
     provider TEXT,
     resume_id TEXT,
+    model TEXT,
+    reasoning_effort TEXT,
     activity_order INTEGER NOT NULL
 );
 CREATE INDEX sessions_recent ON ai_sessions(project_id, hidden, activity_order DESC);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

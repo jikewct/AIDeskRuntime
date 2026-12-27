@@ -68,16 +68,37 @@ impl Host {
         let remote_projects = Arc::new(tokio::sync::RwLock::new(Some(api.clone())));
         let incoming = remote_projects.clone();
         let node = Arc::downgrade(&rc);
-        rc.serve_projects(move |peer, bytes| {
-            let member = node.upgrade().is_some_and(|rc| rc.is_account_peer(&peer));
-            let incoming = incoming.clone();
-            let allowed = member || peers.contains(&peer);
-            let allow_ai = member || ai_peers.contains(&peer);
-            async move {
-                let gate = incoming.read().await;
-                crate::project_api::receive(gate.as_ref(), allowed, allow_ai, bytes).await
-            }
-        })?;
+        let stream_node = node.clone();
+        let stream_api = Arc::downgrade(&api);
+        let grants = ai_peers.clone();
+        rc.serve_projects_with_ai(
+            move |peer, bytes| {
+                let member = node.upgrade().is_some_and(|rc| rc.is_account_peer(&peer));
+                let incoming = incoming.clone();
+                let allowed = member || peers.contains(&peer);
+                let allow_ai = member || ai_peers.contains(&peer);
+                async move {
+                    let gate = incoming.read().await;
+                    crate::project_api::receive(gate.as_ref(), allowed, allow_ai, peer, bytes).await
+                }
+            },
+            move |peer, stream| {
+                let api = stream_api.upgrade();
+                let allowed = grants.contains(&peer);
+                let node = stream_node.clone();
+                async move {
+                    if let Some(api) = api {
+                        let identity = Some(Arc::from(peer.as_str()));
+                        let auth = move || {
+                            node.upgrade()
+                                .is_some_and(|n| allowed || n.is_account_peer(&peer))
+                        };
+                        let _ = crate::ai_transport::serve(stream, api.ai.clone(), identity, auth)
+                            .await;
+                    }
+                }
+            },
+        )?;
         devices.set_peer_sync(Some(rc.account_peer_sync()));
         let ipc = match crate::ipc::Server::start(
             rc.request_handler(),

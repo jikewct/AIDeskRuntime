@@ -1,5 +1,8 @@
 //! Local Runtime host and clients. Starting a client never starts a node.
 mod ai_client;
+mod ai_subscription;
+mod ai_transport;
+pub use ai_subscription::{AiStreamEvent, AiSubscription};
 mod ai_service;
 mod command;
 pub use ai_client::*;

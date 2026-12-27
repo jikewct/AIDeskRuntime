@@ -1,11 +1,13 @@
 mod claude_code;
 mod codex;
+mod codex_pool;
+mod models;
 mod process;
 mod provider;
 mod transcript;
 
 use crate::{
-    AiEvent, EventPage, Provider,
+    AiConfig, AiEvent, EventPage, Provider,
     project_service::{ProjectService, SessionContext, SessionLease},
     runtime_api::ApiError,
 };
@@ -21,6 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use transcript::Journal;
 use uuid::Uuid;
+pub(crate) type Peer = Option<Arc<str>>;
 type Result<T> = std::result::Result<T, ApiError>;
 
 pub(crate) fn error(code: &str) -> ApiError {
@@ -62,6 +65,29 @@ fn busy() -> ApiError {
 pub(crate) enum Operation {
     #[serde(rename = "ai.providers")]
     Providers {},
+    #[serde(rename = "ai.models")]
+    Models {
+        provider: Provider,
+        #[serde(default)]
+        refresh: bool,
+    },
+    #[serde(rename = "ai.configure")]
+    Configure {
+        project_id: String,
+        session_id: String,
+        #[serde(
+            default,
+            deserialize_with = "patch_field",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model: Option<Option<String>>,
+        #[serde(
+            default,
+            deserialize_with = "patch_field",
+            skip_serializing_if = "Option::is_none"
+        )]
+        reasoning_effort: Option<Option<String>>,
+    },
     #[serde(rename = "ai.send")]
     Send {
         project_id: String,
@@ -70,6 +96,8 @@ pub(crate) enum Operation {
         text: String,
         provider: Option<Provider>,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
     },
     #[serde(rename = "ai.events")]
     Events {
@@ -94,13 +122,43 @@ pub(crate) enum Operation {
         turn_id: Uuid,
     },
 }
+fn patch_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+fn validate_config(model: Option<&str>, effort: Option<&str>) -> Result<()> {
+    if model.is_some_and(|m| {
+        m.is_empty()
+            || m.len() > 128
+            || m.starts_with('-')
+            || !m
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+    }) || effort.is_some_and(|e| {
+        e.is_empty()
+            || e.len() > 32
+            || !e.starts_with(|c: char| c.is_ascii_lowercase())
+            || !e
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+    }) {
+        return Err(invalid());
+    }
+    Ok(())
+}
 fn page_size() -> usize {
     100
 }
 impl Operation {
     fn ids(&self) -> (&str, &str) {
         match self {
-            Self::Send {
+            Self::Configure {
+                project_id,
+                session_id,
+                ..
+            }
+            | Self::Send {
                 project_id,
                 session_id,
                 ..
@@ -119,7 +177,7 @@ impl Operation {
                 session_id,
                 ..
             } => (project_id, session_id),
-            Self::Providers {} => unreachable!(),
+            Self::Providers {} | Self::Models { .. } => unreachable!(),
         }
     }
 }
@@ -134,6 +192,8 @@ struct Slot {
 }
 pub(crate) struct AIService {
     projects: Arc<ProjectService>,
+    models: models::Cache,
+    pool: Arc<codex_pool::Pool>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     permits: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -143,10 +203,36 @@ impl AIService {
     pub fn new(projects: Arc<ProjectService>) -> Self {
         Self {
             projects,
+            models: Default::default(),
+            pool: Default::default(),
             slots: Default::default(),
             permits: Arc::new(Semaphore::new(CONCURRENCY as usize)),
             shutdown: CancellationToken::new(),
         }
+    }
+    pub(crate) async fn stopped(&self) {
+        self.shutdown.cancelled().await
+    }
+    pub(crate) async fn observe(
+        self: &Arc<Self>,
+        project_id: String,
+        session_id: String,
+        remote: Peer,
+    ) -> Result<(Value, watch::Receiver<()>)> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (status, rx) = this.handle(
+                &Operation::Status {
+                    project_id,
+                    session_id,
+                },
+                remote,
+                true,
+            )?;
+            Ok((status, rx.ok_or_else(failed)?))
+        })
+        .await
+        .map_err(|_| failed())?
     }
     pub fn stop(&self) {
         self.shutdown.cancel();
@@ -154,13 +240,19 @@ impl AIService {
     pub async fn drain(&self) {
         self.stop();
         let _all = self.permits.acquire_many(CONCURRENCY).await;
+        self.pool.drain().await;
     }
-    pub async fn execute(self: &Arc<Self>, op: Operation, remote: bool) -> Result<Value> {
+    pub async fn execute(self: &Arc<Self>, op: Operation, remote: Peer) -> Result<Value> {
         if self.shutdown.is_cancelled() {
             return Err(busy());
         }
         if matches!(op, Operation::Providers {}) {
-            return Ok(json!(provider::providers(remote).await));
+            return Ok(json!(provider::providers(remote.is_some()).await));
+        }
+        if let Operation::Models { provider, refresh } = op {
+            return Ok(json!(
+                self.models.list(self, provider, remote, refresh).await?
+            ));
         }
         let wait = match &op {
             Operation::Events { wait_ms, limit, .. }
@@ -174,12 +266,12 @@ impl AIService {
         let service = self.clone();
         let (value, receiver) = tokio::task::spawn_blocking(move || {
             service
-                .handle(&op, remote, wait > 0)
-                .map(|(v, r)| (v, r.map(|r| (r, op))))
+                .handle(&op, remote.clone(), wait > 0)
+                .map(|(v, r)| (v, r.map(|r| (r, op, remote))))
         })
         .await
         .map_err(|_| failed())??;
-        if let Some((mut rx, op)) = receiver {
+        if let Some((mut rx, op, remote)) = receiver {
             tokio::select! {
                 _=rx.changed()=>{},
                 _=tokio::time::sleep(Duration::from_millis(wait))=>{},
@@ -197,7 +289,7 @@ impl AIService {
     fn handle(
         self: &Arc<Self>,
         op: &Operation,
-        remote: bool,
+        remote: Peer,
         wait: bool,
     ) -> Result<(Value, Option<watch::Receiver<()>>)> {
         let (p, s) = op.ids();
@@ -226,6 +318,23 @@ impl AIService {
                 _ => Err(error("provider_mismatch")),
             })
             .transpose()?;
+        if let Operation::Configure {
+            model,
+            reasoning_effort,
+            ..
+        } = op
+        {
+            let config = self.models.merge(
+                &ctx,
+                bound,
+                &remote,
+                model.clone(),
+                reasoning_effort.clone(),
+            )?;
+            self.projects.configure_session(p, s, &config)?;
+            slot.changed.send_replace(());
+            return Ok((json!(config), None));
+        }
         let mut file = transcript::open(
             &ctx,
             s,
@@ -261,9 +370,14 @@ impl AIService {
         };
         let mut rx = None;
         let value = match op {
-            Operation::Providers {} => unreachable!(),
+            Operation::Providers {} | Operation::Models { .. } | Operation::Configure { .. } => {
+                unreachable!()
+            }
             Operation::Status { .. } => {
-                json!({"provider":bound,"active_turn_id":state.active.as_ref().map(|a|a.0),"last_turn_id":j.last,
+                if wait {
+                    rx = Some(slot.changed.subscribe());
+                }
+                json!({"model":ctx.model,"reasoning_effort":ctx.reasoning_effort,"provider":bound,"active_turn_id":state.active.as_ref().map(|a|a.0),"last_turn_id":j.last,
                 "state":j.last.map(current).transpose()?.unwrap_or_else(||"idle".into()),"last_seq":j.seq(),"error_code":j.failure})
             }
             Operation::Events {
@@ -288,6 +402,7 @@ impl AIService {
                     && id == turn_id
                 {
                     cancel.cancel();
+                    slot.changed.send_replace(());
                 }
                 json!({"turn_id":turn_id,"provider":bound,"state":current(*turn_id)?})
             }
@@ -296,25 +411,22 @@ impl AIService {
                 turn_id,
                 provider,
                 model,
+                reasoning_effort,
                 ..
             } => {
-                if text.trim().is_empty()
-                    || turn_id.is_nil()
-                    || model.as_ref().is_some_and(|m| {
-                        m.is_empty()
-                            || m.len() > 128
-                            || m.starts_with('-')
-                            || !m
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
-                    })
-                {
+                if text.trim().is_empty() || turn_id.is_nil() {
                     return Err(invalid());
                 }
+                validate_config(model.as_deref(), reasoning_effort.as_deref())?;
                 let mut file = file.ok_or_else(failed)?;
                 if let Some(old) = j.accepted(&mut file, *turn_id)? {
+                    let original = old.overrides.unwrap_or(AiConfig {
+                        model: old.model,
+                        reasoning_effort: old.reasoning_effort,
+                    });
                     if old.text.as_ref() != Some(text)
-                        || old.model != *model
+                        || original.model != *model
+                        || original.reasoning_effort != *reasoning_effort
                         || provider.is_some() && old.provider != *provider
                     {
                         return Err(error("conflict"));
@@ -334,7 +446,14 @@ impl AIService {
                 if j.started && ctx.resume.is_none() {
                     return Err(error("resume_unavailable"));
                 }
-                let executable = provider::resolve(kind, remote)?;
+                let config = self.models.merge(
+                    &ctx,
+                    Some(kind),
+                    &remote,
+                    model.clone().map(Some),
+                    reasoning_effort.clone().map(Some),
+                )?;
+                let executable = provider::resolve(kind, remote.is_some())?;
                 let permit = self
                     .permits
                     .clone()
@@ -344,7 +463,14 @@ impl AIService {
                 let mut accepted = event(j, *turn_id, "turn.accepted");
                 accepted.text = Some(text.clone());
                 accepted.provider = Some(kind);
-                accepted.model = model.clone();
+                accepted.model = config.model.clone();
+                accepted.reasoning_effort = config.reasoning_effort.clone();
+                if config.model != *model || config.reasoning_effort != *reasoning_effort {
+                    accepted.overrides = Some(AiConfig {
+                        model: model.clone(),
+                        reasoning_effort: reasoning_effort.clone(),
+                    });
+                }
                 state.journal.append(&mut file, accepted)?;
                 let cancel = self.shutdown.child_token();
                 state.active = Some((*turn_id, cancel.clone()));
@@ -359,11 +485,14 @@ impl AIService {
                     _permit: permit,
                 };
                 let input = provider::Input {
+                    pool: self.pool.clone(),
+                    remote,
                     ctx,
                     kind,
                     executable,
                     text: text.clone(),
-                    model: model.clone(),
+                    model: config.model,
+                    reasoning_effort: config.reasoning_effort,
                     cancel,
                 };
                 tokio::spawn(task.run(input));
@@ -386,6 +515,8 @@ fn event(j: &Journal, id: Uuid, kind: &str) -> AiEvent {
         text: None,
         provider: None,
         model: None,
+        reasoning_effort: None,
+        overrides: None,
         error_code: None,
         tool: None,
         usage: None,
@@ -459,6 +590,7 @@ impl Task {
         e.text = update.text;
         e.tool = update.tool;
         e.model = update.model;
+        e.reasoning_effort = update.reasoning_effort;
         state.journal.append(&mut self.file, e)?;
         self.slot.changed.send_replace(());
         Ok(())

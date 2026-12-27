@@ -20,6 +20,24 @@ struct Target {
 #[derive(clap::Subcommand)]
 enum Command {
     Providers,
+    Models {
+        #[arg(long)]
+        provider: Provider,
+        #[arg(long)]
+        refresh: bool,
+    },
+    Configure {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, conflicts_with = "clear_model")]
+        model: Option<String>,
+        #[arg(long)]
+        clear_model: bool,
+        #[arg(long, conflicts_with = "clear_reasoning_effort")]
+        reasoning_effort: Option<String>,
+        #[arg(long)]
+        clear_reasoning_effort: bool,
+    },
     Send {
         #[command(flatten)]
         target: Target,
@@ -27,6 +45,8 @@ enum Command {
         provider: Option<Provider>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
         #[arg(long)]
         turn_id: Option<Uuid>,
         /// Prompt text. Omit to read from standard input.
@@ -57,10 +77,30 @@ impl Args {
         }
         match self.command {
             Command::Providers => print_json(ai.providers().await?),
+            Command::Models { provider, refresh } => {
+                print_json(ai.models(provider, refresh).await?)
+            }
+            Command::Configure {
+                target,
+                model,
+                clear_model,
+                reasoning_effort,
+                clear_reasoning_effort,
+            } => print_json(
+                ai.session(&target.project_id, &target.session_id)
+                    .configure(aidesk_runtime::ConfigPatch {
+                        model: model.map(Some).or(clear_model.then_some(None)),
+                        reasoning_effort: reasoning_effort
+                            .map(Some)
+                            .or(clear_reasoning_effort.then_some(None)),
+                    })
+                    .await?,
+            ),
             Command::Send {
                 target,
                 provider,
                 model,
+                reasoning_effort,
                 turn_id,
                 text,
             } => {
@@ -86,6 +126,7 @@ impl Args {
                             turn_id,
                             provider,
                             model,
+                            reasoning_effort,
                         },
                     )
                     .await

@@ -23,7 +23,12 @@ impl RuntimeApi {
 
 pub(crate) const VERSION: u32 = 1;
 pub(super) const METHODS: &[&str] = &[
+    "ai.connect",
+    "ai.subscribe",
+    "ai.unsubscribe",
     "ai.providers",
+    "ai.models",
+    "ai.configure",
     "ai.send",
     "ai.events",
     "ai.status",

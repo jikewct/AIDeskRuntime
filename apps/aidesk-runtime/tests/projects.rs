@@ -47,12 +47,27 @@ async fn legacy_import_is_atomic_and_runs_once() -> Result<()> {
         |row| row.get(0),
     )?;
     assert_eq!(resume, "r1");
+    // Reopen a v1 database with an existing bound session.
+    db.execute_batch(
+        "ALTER TABLE ai_sessions DROP COLUMN model;
+        ALTER TABLE ai_sessions DROP COLUMN reasoning_effort;
+        PRAGMA user_version=1;",
+    )?;
     drop(db);
     let host = Host::start(common::service(data.path()).await?, &[]).await?;
     let client = RuntimeClient::connect(Some(data.path())).await?;
+    let migrated = client.projects(None).get_session("p", "s").await?;
+    assert_eq!(migrated.title, "changed");
+    assert_eq!(migrated.model, None);
+    assert_eq!(migrated.reasoning_effort, None);
+    let db = rusqlite::Connection::open(data.path().join("projects.db"))?;
     assert_eq!(
-        client.projects(None).get_session("p", "s").await?.title,
-        "changed"
+        db.query_row(
+            "SELECT resume_id FROM ai_sessions WHERE id='s' AND provider='example'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "r1"
     );
     host.stop().await;
     Ok(())

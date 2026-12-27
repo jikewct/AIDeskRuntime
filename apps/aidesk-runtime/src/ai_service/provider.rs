@@ -15,16 +15,20 @@ use tokio::{
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 pub(super) struct Input {
+    pub pool: Arc<codex_pool::Pool>,
+    pub remote: Peer,
     pub kind: Provider,
     pub executable: PathBuf,
     pub ctx: SessionContext,
     pub text: String,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub cancel: CancellationToken,
 }
 pub(super) struct Update {
     pub kind: &'static str,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub text: Option<String>,
     pub tool: Option<String>,
 }
@@ -149,7 +153,15 @@ async fn probe(provider: Provider, remote: bool) -> ProviderInfo {
             };
             info.version = timeout(Duration::from_secs(5), probe).await.ok().flatten();
             if info.version.is_some() {
-                info.capabilities = vec!["stream".into(), "resume".into(), "cancel".into()];
+                info.capabilities = vec![
+                    "stream".into(),
+                    "resume".into(),
+                    "cancel".into(),
+                    "models".into(),
+                ];
+                if provider == Provider::Codex || claude_code::efforts(&path).await.is_some() {
+                    info.capabilities.push("reasoning_effort".into());
+                }
             }
         }
     }
@@ -165,12 +177,23 @@ pub async fn providers(remote: bool) -> Vec<ProviderInfo> {
 
 pub(super) struct Stream {
     pub usage: Option<crate::TokenUsage>,
-    pub stdin: Option<ChildStdin>,
-    pub lines: FramedRead<ChildStdout, LinesCodec>,
     pub lease: Arc<SessionLease>,
     tx: Sender<Update>,
 }
-impl Stream {
+pub(super) struct Wire {
+    pub stdin: Option<ChildStdin>,
+    lines: FramedRead<ChildStdout, LinesCodec>,
+}
+impl Wire {
+    pub fn new(child: &mut tokio::process::Child) -> Result<Self> {
+        Ok(Self {
+            stdin: child.stdin.take(),
+            lines: FramedRead::new(
+                child.stdout.take().ok_or_else(failed)?,
+                LinesCodec::new_with_max_length(4 * 1024 * 1024),
+            ),
+        })
+    }
     pub async fn next(&mut self) -> Result<Value> {
         let line = self
             .lines
@@ -187,6 +210,20 @@ impl Stream {
             .as_mut()
             .ok_or_else(failed)?
             .write_all(&bytes)
+            .await
+            .map_err(|_| failed())
+    }
+}
+impl Stream {
+    pub async fn started(&self, model: &Value, effort: &Value) -> Result<()> {
+        self.tx
+            .send(Update {
+                kind: "turn.started",
+                text: None,
+                tool: None,
+                model: model.as_str().map(str::to_owned),
+                reasoning_effort: effort.as_str().map(str::to_owned),
+            })
             .await
             .map_err(|_| failed())
     }
@@ -210,14 +247,14 @@ impl Stream {
         kind: &'static str,
         text: Option<&str>,
         tool: Option<&str>,
-        model: Option<&str>,
     ) -> Result<()> {
         self.tx
             .send(Update {
                 kind,
                 text: text.map(str::to_owned),
                 tool: tool.map(str::to_owned),
-                model: model.map(str::to_owned),
+                reasoning_effort: None,
+                model: None,
             })
             .await
             .map_err(|_| failed())
@@ -225,8 +262,7 @@ impl Stream {
     pub async fn delta(&self, mut text: &str) -> Result<()> {
         while !text.is_empty() {
             let n = text.floor_char_boundary(16384.min(text.len()));
-            self.emit("assistant.delta", Some(&text[..n]), None, None)
-                .await?;
+            self.emit("assistant.delta", Some(&text[..n]), None).await?;
             text = &text[n..];
         }
         Ok(())
@@ -262,60 +298,27 @@ pub async fn run(
     if input.cancel.is_cancelled() {
         return Ok(None);
     }
-    let mut cmd = process::command(&input.executable);
-    cmd.current_dir(&input.ctx.root);
-    let native_id = match input.kind {
-        Provider::Codex => {
-            cmd.args([
-                "app-server",
-                "--listen",
-                "stdio://",
-                "--disable",
-                "hooks",
-                "-c",
-                "mcp_servers={}",
-            ]);
-            None
-        }
-        Provider::ClaudeCode => Some(claude_code::configure(&input, &mut cmd)?),
-    };
-    let mut child = cmd.spawn().map_err(|_| error("provider_unavailable"))?;
-    let group = process::Group::attach(&child)?;
     let mut stream = Stream {
         usage: None,
-        stdin: child.stdin.take(),
-        lines: FramedRead::new(
-            child.stdout.take().ok_or_else(failed)?,
-            LinesCodec::new_with_max_length(4 * 1024 * 1024),
-        ),
         lease,
         tx,
     };
-    let mut interrupt = None;
+    if input.kind == Provider::Codex {
+        codex::run(&input, &mut stream).await?;
+        return Ok(stream.usage);
+    }
+    let mut cmd = process::command(&input.executable);
+    cmd.current_dir(&input.ctx.root);
+    let id = claude_code::configure(&input, &mut cmd)?;
+    let mut child = cmd.spawn().map_err(|_| error("provider_unavailable"))?;
+    let group = process::Group::attach(&child)?;
+    let mut wire = Wire::new(&mut child)?;
     let result = tokio::select! {
-        biased;
         _=input.cancel.cancelled()=>Ok(()),
-        result=async{
-            match native_id{
-                None=>codex::run(&input,&mut stream,&mut interrupt).await,
-                Some(id)=>claude_code::run(&input,&mut stream,&id).await,
-            }
-        }=>result,
+        result=claude_code::run(&input,&mut stream,&mut wire,&id)=>result,
         _=tokio::time::sleep(Duration::from_secs(1800))=>Err(failed()),
     };
-    if input.cancel.is_cancelled()
-        && let Some(frame) = interrupt
-    {
-        let _ = timeout(Duration::from_secs(2), async {
-            stream.write(frame).await?;
-            loop {
-                if stream.next().await?["method"] == "turn/completed" {
-                    return Ok::<(), ApiError>(());
-                }
-            }
-        })
-        .await;
-    }
+    drop(wire);
     let usage = stream.usage.take();
     drop(stream);
     let mut result = result;

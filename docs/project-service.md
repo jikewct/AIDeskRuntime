@@ -64,7 +64,7 @@ let remote = open_project(&client, Some("0123456789"), "/srv/demo").await?;
 {"version":1,"id":"p1","method":"project.open","params":{"device_code":"0123456789","path":"/srv/demo"}}
 {"version":1,"id":"p1","result":{"id":"prj_1","name":"demo","path":"/srv/demo","last_opened_at":1798000000}}
 {"version":1,"id":"s1","method":"project.session.list","params":{"device_code":"0123456789","project_id":"prj_1"}}
-{"version":1,"id":"s1","result":[{"id":"ses_1","project_id":"prj_1","title":"检查启动流程","updated_at":1797900000}]}
+{"version":1,"id":"s1","result":[{"id":"ses_1","project_id":"prj_1","title":"检查启动流程","updated_at":1797900000,"model":null,"reasoning_effort":null}]}
 ```
 
 本机调用只需省略 `device_code` 并传本机路径。CLI 可统一使用 `adrt project [--device <设备码>] open <路径>` 和 `adrt project [--device <设备码>] session list <项目ID>`。CLI 与大厅共用 Rust 方法，不直接读写项目文件。
@@ -84,7 +84,7 @@ let remote = open_project(&client, Some("0123456789"), "/srv/demo").await?;
 ### 路径与持久化
 
 - 路径按目标系统的绝对路径传递，控制端原样转发。由目标 Host 检查目录存在、可访问并解析符号链接，按目标文件系统的路径等价规则去重。ID 为首次登记时生成的稳定随机字符串。名称、路径和设备码均不充当 ID。
-- Host 按需打开单个 SQLite 连接，在阻塞线程中串行操作。通过路径唯一约束和 UPSERT 复用项目，排序字段保证同一秒内的多次操作顺序稳定。[表结构](../apps/aidesk-runtime/src/project_service/schema.sql) 使用 `PRAGMA user_version` 管理版本。数据库损坏或版本过高时仅项目接口报错。
+- Host 按需打开单个 SQLite 连接，在阻塞线程中串行操作。通过路径唯一约束和 UPSERT 复用项目，排序字段保证同一秒内的多次操作顺序稳定。[表结构](../apps/aidesk-runtime/src/project_service/schema.sql) 使用 `PRAGMA user_version` 管理版本。版本 2 为会话添加可空的 `model` 和 `reasoning_effort`，首次打开版本 1 的数据库时自动在事务内迁移。数据库损坏或版本过高时仅项目接口报错。
 - 首次建表和导入旧版 `projects.json` 在同一事务内完成。保留原 ID、显示名、会话归属、隐藏状态和顺序，失败时回滚并允许修复后重试。成功后保留原文件，重启不会再次导入。旧索引没有聊天正文，导入无需访问各项目目录。
 - 创建会话时先在事务内插入元数据，再以独占方式创建项目内的空 JSONL 文件，最后提交。文件创建失败会回滚元数据。数据库和文件系统无法共用事务，进程异常退出可能留下未登记的空文件。项目接口不读取正文，也不自动清理已有文件。
 - 列表读取索引，避免逐个访问磁盘。目录失效时仍能查看索引和移除项目。打开、创建会话和实际执行前校验目录，失效返回新增错误码 `path_unavailable`，禁止回退到 Host 工作目录。目录移动后按新路径打开为新项目。
@@ -92,7 +92,7 @@ let remote = open_project(&client, Some("0123456789"), "/srv/demo").await?;
 
 ### AI 会话衔接
 
-提供方接入、消息回放和远程执行授权详见 [AIService 设计方案](ai-service.md)。
+提供方接入、消息回放和远程执行授权详见 [AIService 设计方案](ai-service.md)。[V2 资源定位草案](ai-service/data-model.md) 仅对新建项目和会话引入标准 UUID，保留旧 ID 和历史文件名。V2 在目标设备上由会话 ID 反查项目，以下描述的是现有 V1 行为。
 
 发送消息、流式输出、取消和历史回放由 AIService 提供。该模块在目标 Host 上用两个 ID 获取项目目录及会话恢复信息，首次执行后将提供方和恢复标识写回原会话。继续时复用该标识，恢复失败明确报错，避免静默开启新对话。同一会话同一时间只接受一次执行。AI 会话与账号登录、远控连接、桌面会话分别管理。
 

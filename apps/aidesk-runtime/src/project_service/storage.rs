@@ -50,7 +50,16 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
             import_legacy(&tx, &path.with_extension("json"))?;
             tx.commit()?;
         }
-        1 => {}
+        1 => {
+            let tx = db.transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE ai_sessions ADD COLUMN model TEXT;
+                ALTER TABLE ai_sessions ADD COLUMN reasoning_effort TEXT;
+                PRAGMA user_version = 2;",
+            )?;
+            tx.commit()?;
+        }
+        2 => {}
         _ => return Err(storage_error()),
     }
     Ok(db)

@@ -108,6 +108,15 @@ impl Server {
                     };
                     let Ok(Ok(request)) = request else { return };
                     if is_json_request(&request) {
+                        if let Ok(frame) = serde_json::from_str::<serde_json::Value>(&request)
+                            && frame["method"] == "ai.connect"
+                        {
+                            tokio::select! {
+                                _=closed.changed()=>{},
+                                _=crate::ai_transport::accept(stream,api,frame)=>{},
+                            }
+                            return;
+                        }
                         // HTTP calls have their own deadlines. Do not cancel
                         // an accepted login/logout/write halfway through on a
                         // transport timeout or when stopping the listener.
@@ -200,6 +209,12 @@ impl Client {
         &self.endpoint_id
     }
 
+    pub(crate) async fn stream(&self) -> Result<tokio::net::TcpStream> {
+        let mut stream = tokio::net::TcpStream::connect(self.address).await?;
+        stream.set_nodelay(true)?;
+        stream.write_all(&self.token).await?;
+        Ok(stream)
+    }
     pub(crate) fn request(&self, request: &str) -> Result<String> {
         ensure!(request.len() <= 64 * 1024, "local IPC request too large");
         let mut stream = TcpStream::connect_timeout(&self.address, WAIT)

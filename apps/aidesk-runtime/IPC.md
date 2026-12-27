@@ -14,7 +14,7 @@ DeviceService 处理，远控请求仍交给 RcService；rc 不依赖这套账�
 1. 在目标 Runtime 的数据目录读取 `node-ipc.json`，包含 `address`、`token` 和 `endpoint_id`。
 2. 检查地址为回环地址、endpoint ID 与预期的本机身份一致，再建立 TCP 连接。
 3. 写入 32 字节原始 token，随后写入 4 字节大端无符号请求长度及 UTF-8 请求。
-4. 读取 4 字节大端响应长度及 UTF-8 响应，每次连接处理一个请求。
+4. 读取 4 字节大端响应长度及 UTF-8 响应，一般每次连接处理一个请求。`ai.connect` 握手成功后可在该连接上持续收发帧。
 
 请求最多 64 KiB，响应最多 4 MiB。Unix 发现文件权限为 0600。
 认证失败、非法长度及不受支持的旧 rc 命令直接关闭连接，不返回错误详情。
@@ -22,6 +22,25 @@ DeviceService 处理，远控请求仍交给 RcService；rc 不依赖这套账�
 
 rc 的制表符请求及原有超时规则不变。以 `{` 开头（允许前导空白）的请求进入
 Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表示 rc 协议版本。
+
+## AI 持续连接
+
+本节描述已实现的协议 1。规划中的 [AIService V2 接口](../../docs/ai-service/api.md) 和 [结构化同步报文](../../docs/ai-service/streaming.md) 单独维护。
+
+本地使用相同的 token 和大端长度前缀，仅在连接开始时发送一次 token。客户端先检查 `runtime.info.methods` 是否包含 `ai.connect`。示例中每行代表一帧，依次为握手、握手响应、订阅、取消订阅。
+
+```jsonl
+{"version":1,"id":"open","method":"ai.connect","params":{"protocol":1}}
+{"type":"response","id":"open","result":{"protocol":1}}
+{"type":"request","id":"s1","method":"ai.subscribe","params":{"project_id":"p","session_id":"s","after_seq":0}}
+{"type":"request","id":"u1","method":"ai.unsubscribe","params":{"subscription_id":"s1"}}
+```
+
+- 远程访问在握手参数中传 `device_code` 和可选的 `expected_endpoint_id`。响应的 `result.endpoint_id` 为已核对的远端身份。后续帧固定使用这个目标。
+- 每个请求用独立的字符串 `id`。响应使用 `type=response`，携带原 `id` 和 `result` 或 `error`。连接接受下方的 `ai.*` 业务方法。请求上限 64 KiB，服务端每帧上限 4 MiB。
+- 订阅 ID 等于该请求 ID。首次响应包含 `ai.status` 快照和 `subscription_id`。推送帧包含 `subscription_id`。`type=event` 携带 `event`，`type=status` 携带状态或配置变化后的 `status`，`type=error` 携带订阅错误 `error` 和 `id`。同一连接可以有多个订阅，响应和推送可交错。
+- `after_seq` 传最后已处理的事件序号，默认 0。超过当前末尾返回 `invalid_params`。重连后从该游标续订，不要用状态快照的 `last_seq` 替代已处理游标。订阅和取消任务相互独立。
+- 客户端每 15 秒发送 `{"type":"ping"}`，服务端返回 `{"type":"pong"}`。连续 45 秒未收到完整帧时断开。旧版客户端仍可调用 `ai.events`。
 
 ## JSON 请求与响应
 
@@ -78,8 +97,10 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `project.session.rename` | `project_id`, `session_id`, `title` | 更新后的摘要 |
 | `project.session.remove` | `project_id`, `session_id` | `null`，隐藏会话 |
 | `ai.providers` | `{}` | 目标机可用的提供方、版本、能力和登录探测状态 |
-| `ai.send` | `project_id`, `session_id`, `turn_id` UUID, `text`, `provider?`, `model?` | `{turn_id,provider,state}`，首次发送必须指定 `codex` 或 `claude_code` |
-| `ai.status` | `project_id`, `session_id` | `{provider,active_turn_id,last_turn_id,state,last_seq,error_code}` |
+| `ai.models` | `provider`, `refresh?` | `{provider,models,source,cached}`，每个模型包含推理档位 |
+| `ai.configure` | `project_id`, `session_id`, `model?`, `reasoning_effort?` | 返回更新后的会话默认值，显式传 `null` 可清除对应项 |
+| `ai.send` | `project_id`, `session_id`, `turn_id` UUID, `text`, `provider?`, `model?`, `reasoning_effort?` | `{turn_id,provider,state}`，首次发送必须指定 `codex` 或 `claude_code` |
+| `ai.status` | `project_id`, `session_id` | `{provider,model,reasoning_effort,active_turn_id,last_turn_id,state,last_seq,error_code}` |
 | `ai.events` | `project_id`, `session_id`, `after_seq?`, `wait_ms?`, `limit?` | `{events,next_seq,has_more}`，默认从 0 开始、不等待、最多 100 条，最大等待 5000 毫秒和 500 条 |
 | `ai.cancel` | `project_id`, `session_id`, `turn_id` | `{turn_id,provider,state}`，重复取消同一轮不会影响后续轮次 |
 

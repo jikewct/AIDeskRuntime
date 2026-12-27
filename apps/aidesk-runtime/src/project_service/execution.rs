@@ -4,6 +4,8 @@ pub(crate) struct SessionContext {
     pub root: String,
     pub provider: Option<String>,
     pub resume: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
 }
 pub(crate) struct SessionLease {
     owner: Arc<ProjectService>,
@@ -19,9 +21,10 @@ impl Drop for SessionLease {
 
 impl ProjectService {
     pub(crate) fn context(&self, p: &str, s: &str) -> Result<SessionContext> {
-        let ctx = self.with_db(|db| {
-            db.query_row(
-                "SELECT p.path,s.provider,s.resume_id FROM ai_sessions s
+        let ctx =
+            self.with_db(|db| {
+                db.query_row(
+                "SELECT p.path,s.provider,s.resume_id,s.model,s.reasoning_effort FROM ai_sessions s
                  JOIN projects p ON p.id=s.project_id
                  WHERE p.id=? AND s.id=? AND p.hidden=0 AND s.hidden=0",
                 params![p, s],
@@ -29,17 +32,31 @@ impl ProjectService {
                     Ok(SessionContext {
                         root: r.get(0)?,
                         provider: r.get(1)?,
-                        resume: r.get(2)?,
+                        resume: r.get(2)?, model:r.get(3)?, reasoning_effort:r.get(4)?,
                     })
                 },
             )
             .optional()?
             .ok_or_else(missing)
-        })?;
+            })?;
         if directory(&ctx.root)? != ctx.root {
             return Err(unavailable());
         }
         Ok(ctx)
+    }
+
+    pub(crate) fn configure_session(
+        &self,
+        p: &str,
+        s: &str,
+        config: &crate::AiConfig,
+    ) -> Result<()> {
+        self.with_db(|db| {
+            get_project(db,p)?;
+            if db.execute("UPDATE ai_sessions SET model=?,reasoning_effort=? WHERE project_id=? AND id=? AND hidden=0",
+                params![config.model,config.reasoning_effort,p,s])? != 1 {return Err(missing())}
+            Ok(())
+        })
     }
 
     // Removal checks the same registry under the same database lock.

@@ -213,9 +213,17 @@ Rust 使用 `client.projects(None)` 或 `client.projects(Some("0123456789"))`。
 
 ```powershell
 adrt ai providers
+adrt ai models --provider codex
+adrt ai models --provider claude_code --refresh
 $p = adrt project open "E:\work\demo" | ConvertFrom-Json
 $s = adrt project session create $p.id --title "项目结构" | ConvertFrom-Json
+# 从模型列表中选择支持 high 的模型。也可跳过配置，沿用提供方默认值。
+$list = adrt ai models --provider codex | ConvertFrom-Json
+$m = $list.models | Where-Object { $_.reasoning_efforts -contains 'high' } | Select-Object -First 1
+if ($m) { adrt ai configure $p.id $s.id --model $m.id --reasoning-effort high }
 $turn = adrt ai send $p.id $s.id --provider codex "从哪里启动？" | ConvertFrom-Json
+# 单轮覆盖可在 send 后加 --reasoning-effort low（需模型支持）
+# 清除默认值可用 adrt ai configure $p.id $s.id --clear-model --clear-reasoning-effort
 adrt ai status $p.id $s.id
 adrt ai events $p.id $s.id --after-seq 0 --wait-ms 1000
 adrt ai cancel $p.id $s.id $turn.turn_id
