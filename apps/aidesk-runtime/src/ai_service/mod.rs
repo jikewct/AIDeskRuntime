@@ -191,6 +191,8 @@ struct Slot {
     changed: watch::Sender<()>,
 }
 pub(crate) struct AIService {
+    node: std::sync::Weak<aidesk_rc::RcService>,
+    account_codex: bool,
     projects: Arc<ProjectService>,
     models: models::Cache,
     pool: Arc<codex_pool::Pool>,
@@ -200,8 +202,23 @@ pub(crate) struct AIService {
 }
 const CONCURRENCY: u32 = 4;
 impl AIService {
-    pub fn new(projects: Arc<ProjectService>) -> Self {
+    fn access(&self, remote: &Peer) -> provider::Access {
+        // Recheck the live account directory even on an already authorized stream.
+        match remote {
+            None => provider::Access::Local,
+            Some(peer)
+                if self.account_codex
+                    && self.node.upgrade().is_some_and(|n| n.is_account_peer(peer)) =>
+            {
+                provider::Access::Account
+            }
+            Some(_) => provider::Access::Isolated,
+        }
+    }
+    pub fn new(projects: Arc<ProjectService>, node: std::sync::Weak<aidesk_rc::RcService>) -> Self {
         Self {
+            node,
+            account_codex: std::env::var("AIDESK_ALLOW_ACCOUNT_CODEX").as_deref() == Ok("1"),
             projects,
             models: Default::default(),
             pool: Default::default(),
@@ -247,7 +264,7 @@ impl AIService {
             return Err(busy());
         }
         if matches!(op, Operation::Providers {}) {
-            return Ok(json!(provider::providers(remote.is_some()).await));
+            return Ok(json!(provider::providers(self.access(&remote)).await));
         }
         if let Operation::Models { provider, refresh } = op {
             return Ok(json!(
@@ -324,7 +341,7 @@ impl AIService {
             ..
         } = op
         {
-            let config = self.models.merge(
+            let config = self.merge(
                 &ctx,
                 bound,
                 &remote,
@@ -446,14 +463,14 @@ impl AIService {
                 if j.started && ctx.resume.is_none() {
                     return Err(error("resume_unavailable"));
                 }
-                let config = self.models.merge(
+                let config = self.merge(
                     &ctx,
                     Some(kind),
                     &remote,
                     model.clone().map(Some),
                     reasoning_effort.clone().map(Some),
                 )?;
-                let executable = provider::resolve(kind, remote.is_some())?;
+                let executable = provider::resolve(kind, self.access(&remote))?;
                 let permit = self
                     .permits
                     .clone()

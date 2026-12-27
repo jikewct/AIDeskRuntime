@@ -22,7 +22,7 @@ impl Cache {
         remote: Peer,
         refresh: bool,
     ) -> Result<ModelList> {
-        let path = provider::resolve(kind, remote.is_some())?;
+        let path = provider::resolve(kind, service.access(&remote))?;
         if !refresh && let Some(mut list) = self.get(kind, &remote, path.clone())? {
             list.cached = true;
             return Ok(list);
@@ -53,7 +53,9 @@ impl Cache {
             .insert((kind, remote, path), (Instant::now(), list.clone()));
         Ok(list)
     }
-    pub fn merge(
+}
+impl AIService {
+    pub(super) fn merge(
         &self,
         ctx: &SessionContext,
         kind: Option<Provider>,
@@ -70,11 +72,11 @@ impl Cache {
         if let Some(e) = &reasoning_effort {
             let list = kind
                 .and_then(|k| {
-                    provider::resolve(k, remote.is_some())
+                    provider::resolve(k, self.access(remote))
                         .ok()
                         .map(|path| (k, path))
                 })
-                .map(|(k, path)| self.get(k, remote, path))
+                .map(|(k, path)| self.models.get(k, remote, path))
                 .transpose()?
                 .flatten();
             let known = list

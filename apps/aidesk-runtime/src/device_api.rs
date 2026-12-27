@@ -94,12 +94,15 @@ impl DeviceApi {
             Operation::HeartbeatStatus => return Ok(json!(self.heartbeat_status())),
             _ => {}
         }
-        // Reject concurrent foreground requests before side effects. A foreground
-        // request may wait for an accepted heartbeat, then takes precedence over
-        // the next background tick. rc and diagnostic reads never wait here.
-        let _request = self.requests.try_lock().map_err(|_| {
-            ApiError::new("busy", "Another account or device request is in progress")
-        })?;
+        // Concurrent project and AI RPCs each resolve the target via device.get.
+        // Queue these reads, but still reject competing writes before side effects.
+        let _request = if matches!(operation, Operation::Get(_)) {
+            self.requests.lock().await
+        } else {
+            self.requests.try_lock().map_err(|_| {
+                ApiError::new("busy", "Another account or device request is in progress")
+            })?
+        };
         let mut service = self.service.lock().await;
         match operation {
             Operation::DeviceCode => {

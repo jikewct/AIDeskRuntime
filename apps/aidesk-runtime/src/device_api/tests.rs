@@ -460,6 +460,22 @@ async fn rejects_bad_requests_and_observes_shared_logout_and_revocation() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_remote_routes_wait_for_device_lookup() -> Result<()> {
+    let f = Fixture::new().await?;
+    f.login().await?;
+    let (list, send, status) = tokio::join!(
+        f.api.resolve_endpoint(CODE.into()),
+        f.api.resolve_endpoint(CODE.into()),
+        f.api.resolve_endpoint(CODE.into()),
+    );
+    for result in [list, send, status] {
+        ensure!(result.is_ok_and(|endpoint| endpoint == f.mock.endpoint));
+    }
+    f.ipc.stop().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_device_writes_are_rejected_and_shutdown_drains_accepted_write() -> Result<()> {
     let f = Fixture::new().await?;

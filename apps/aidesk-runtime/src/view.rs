@@ -75,6 +75,10 @@ pub(crate) fn run_internal(command: &crate::Command) -> Option<Result<i32>> {
             let command = aidesk_rc::EmbeddedView::try_parse_from(
                 std::iter::once(std::ffi::OsString::from("view")).chain(arguments.iter().cloned()),
             )?;
+            anyhow::ensure!(
+                !managed || !command.uses_stdin(),
+                "managed viewer reserves stdin for parent lifetime"
+            );
             let client = RuntimeClient::from_key(command.key()?.to_owned())?;
             if managed {
                 aidesk_rc::embedded::watch_viewer_parent()?;

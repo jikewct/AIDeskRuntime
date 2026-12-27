@@ -239,7 +239,9 @@ Host 从绝对 PATH 目录查找本机 CLI，也可在启动前设置 `AIDESK_CO
 
 同账号已自动获得 AI 权限。显式授权时，目标机使用 `adrt host --allow-projects <控制端endpoint_id> --allow-ai <同一endpoint_id>` 同时授权。授权覆盖该 Host 的全部项目、对话正文、发送和取消权限，随 Host 退出失效。控制端可执行 `adrt ai --device 0123456789 status <项目ID> <会话ID>`。恢复已保存的设备可加 `--expected-endpoint-id`。
 
-远程发送默认关闭。目标机管理员需为对应提供方配置 `AIDESK_REMOTE_CODEX_BIN` 或 `AIDESK_REMOTE_CLAUDE_BIN`，指向已隔离的可信启动程序。它需要接受与官方 CLI 一致的参数及标准输入输出协议，在传入的工作目录内只读执行，限制工作区外访问、命令、hooks 和外部工具，并为连续调用保留同一用户的原生上下文。Runtime 不提供或验证外部沙箱，不能用未隔离的普通 CLI 代替。未配置时仍可授权查看历史，远程发送返回 `forbidden`。
+远程发送默认关闭。使用隔离模式时，目标机管理员需为对应提供方配置 `AIDESK_REMOTE_CODEX_BIN` 或 `AIDESK_REMOTE_CLAUDE_BIN`，指向已隔离的可信启动程序。它需要接受与官方 CLI 一致的参数及标准输入输出协议，在传入的工作目录内只读执行，限制工作区外访问、命令、hooks 和外部工具，并为连续调用保留同一用户的原生上下文。Runtime 不提供或验证外部沙箱，不能用未隔离的普通 CLI 代替。未配置且未启用下述同账号模式时仍可授权查看历史，远程发送返回 `forbidden`。
+
+仅在信任账号下全部设备时，可在目标 Host 启动前设置 `AIDESK_ALLOW_ACCOUNT_CODEX=1` 并重启。此时已验证的同账号设备可使用目标机用户的普通 Codex 和登录状态，仍采用只读沙箱，但缺少外部启动器的隔离。仅通过 `--allow-ai` 授权的设备和 Claude Code 不适用。若设置了 `AIDESK_REMOTE_CODEX_BIN`，则始终优先使用该启动器，路径无效也不会回退。取消同账号模式需移除开关并重启 Host。
 
 详见 [AIService](../../docs/ai-service.md) 和 [IPC 协议](IPC.md)。
 

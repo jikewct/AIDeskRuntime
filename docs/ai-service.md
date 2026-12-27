@@ -64,7 +64,7 @@ chat.cancel(&next.turn_id).await?;
 - `provider` 取 `codex` 或 `claude_code`。未绑定时必填，已绑定时允许省略，传入不同值返回 `provider_mismatch`。配置会话不会绑定提供方。
 - `ai.providers` 的 `models` 和 `reasoning_effort` 能力分别表示可查询模型和支持设置强度。`ai.models` 不要求项目或会话。每项包含 `id, name, description?, is_default, reasoning_efforts, default_reasoning_effort?`。选择器应按当前模型显示档位。未列出的自定义模型 ID 仍可传入。
 - Codex 通过 App Server 的 `model/list` 分页查询，发送时设置 `turn/start.effort`。Claude Code 使用 stream-json 初始化响应和 `--help` 探测，发送时使用 `--effort`。无法获取 Claude 原生列表时返回 `sonnet, opus, haiku` 别名，标记 `source=builtin`，仅供选择参考。原生列表标记 `source=provider`。
-- 目标 Host 按提供方、启动程序路径和本机或远程环境缓存 5 分钟。切换 CLI 登录账号后用 `refresh=true` 刷新。远程请求始终使用目标机的隔离启动程序。
+- 目标 Host 按提供方、启动程序路径和本机或远程环境缓存 5 分钟。切换 CLI 登录账号后用 `refresh=true` 刷新。远程模型查询与发送使用相同的启动器选择规则。
 - `ai.configure` 省略字段保留原值，传 `null` 清除。Rust 的 `ConfigPatch` 分别用 `None`、`Some(None)` 和 `Some(Some(value))` 表示保留、清除和设置。修改在下一轮生效。`ai.send` 单轮参数优先于会话默认值，未设置时沿用提供方默认行为。`ai.status` 展示会话默认值。
 - 切换模型时仅在缓存确认新模型支持旧档位时继承强度。已知原生模型不支持指定档位时返回 `invalid_params`。缺少模型信息时由提供方执行时校验。重试按原始单轮参数判断冲突，不重新应用后续配置。
 - `turn_id` 是客户端为每次发送生成的 UUID，Rust 和 CLI 在发出请求前生成并保留该值，也允许调用方显式传入。相同会话和轮次重复提交同一内容返回原状态，内容或显式选项冲突返回 `conflict`。网络超时先查状态和事件，不能换新 ID 自动重发。
@@ -178,7 +178,7 @@ sequenceDiagram
 - 本机通过已认证的 Runtime IPC 调用。远程由本机 Host 核验设备码、目标 endpoint 和账号访问权限，目标 Host 再核验调用方身份。远程代码、原生 CLI、凭据和正文文件均留在目标设备，界面只接收授权返回的事件。
 - 开发期同账号已绑定设备自动获得全部 AI 权限，包括对话正文、发送和取消。对其他设备，现有 `--allow-projects` 只允许管理元数据。另提供本次 Host 有效的 `--allow-ai <控制端endpoint_id>`，要求同时拥有项目授权，额外允许查看对话、发送和取消。首版范围覆盖目标 Host 下全部项目，启动帮助必须明确告知。未授权时连历史正文也不可读取。
 - 当前 rc 节点仅注册一个应用处理器。现有处理器区分项目与 AI 请求，保留旧项目报文格式，为 AI 增加带版本的明确操作白名单和错误响应。旧对端不支持时返回 `unsupported_version` 或可识别的能力缺失提示。拒绝嵌套路由、任意 IPC、外部 cwd、可执行路径、环境变量及原生恢复 ID。
-- 首版面向只读问答和代码审查。工具白名单不等于操作系统沙箱。远程启用前须验证工作区外读取、写入、命令执行、项目 hooks 和外部工具的隔离。目标机须显式配置 `AIDESK_REMOTE_CODEX_BIN` 或 `AIDESK_REMOTE_CLAUDE_BIN` 指向可信的隔离启动程序。未配置则返回 `forbidden`。启动程序的隔离能力由部署方保证，详见 [Runtime 远程访问](../apps/aidesk-runtime/README.md#远程访问)。编辑文件、运行命令以及逐次交互审批后续单独设计，禁止自动接受全部权限请求。
+- 首版面向只读问答和代码审查。工具白名单不等于操作系统沙箱。远程启用前须验证工作区外读取、写入、命令执行、项目 hooks 和外部工具的隔离。默认情况下，目标机须显式配置 `AIDESK_REMOTE_CODEX_BIN` 或 `AIDESK_REMOTE_CLAUDE_BIN` 指向可信的隔离启动程序。未配置则返回 `forbidden`。例外是目标 Host 显式设置 `AIDESK_ALLOW_ACCOUNT_CODEX=1` 后，已验证的同账号设备可以使用目标机的普通 Codex，缺少外部隔离。启动程序的隔离能力由部署方保证，详见 [Runtime 远程访问](../apps/aidesk-runtime/README.md#远程访问)。编辑文件、运行命令以及逐次交互审批后续单独设计，禁止自动接受全部权限请求。
 
 ### 错误与处理
 

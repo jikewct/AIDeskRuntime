@@ -14,8 +14,11 @@ impl RuntimeApi {
         let path = devices.identity().key_path.with_file_name("projects.db");
         let projects = Arc::new(ProjectService::new(path));
         Self {
+            ai: Arc::new(crate::ai_service::AIService::new(
+                projects.clone(),
+                devices.node.clone(),
+            )),
             devices,
-            ai: Arc::new(crate::ai_service::AIService::new(projects.clone())),
             projects,
         }
     }

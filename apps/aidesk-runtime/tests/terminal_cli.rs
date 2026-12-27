@@ -107,6 +107,18 @@ fn viewer_reports_missing_build_or_host_and_keeps_internal_commands_hidden() -> 
             .output()?;
         ensure!(output.status.code() == Some(255));
         ensure!(String::from_utf8_lossy(&output.stderr).contains("requires --key"));
+
+        for options in [
+            &["--proof-stdin"][..],
+            &["--private-display", "--display", "1"],
+        ] {
+            let output = Command::new(binary)
+                .args(["__rc-view", "--managed", &"01".repeat(32)])
+                .args(options)
+                .output()?;
+            let error = String::from_utf8_lossy(&output.stderr);
+            ensure!(!output.status.success() && error.contains("reserves stdin"), "{error}");
+        }
     }
     Ok(())
 }

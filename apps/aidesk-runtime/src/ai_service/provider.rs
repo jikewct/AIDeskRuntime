@@ -56,24 +56,51 @@ fn executable(path: &Path) -> bool {
     }
     true
 }
-pub(super) fn resolve(kind: Provider, remote: bool) -> Result<PathBuf> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Access {
+    Local,
+    Isolated,
+    Account,
+}
+
+impl Access {
+    fn permits_local(self, kind: Provider) -> bool {
+        self == Self::Local || (self == Self::Account && kind == Provider::Codex)
+    }
+}
+
+#[test]
+fn account_access_only_relaxes_codex() {
+    assert!(Access::Account.permits_local(Provider::Codex));
+    assert!(!Access::Account.permits_local(Provider::ClaudeCode));
+    for kind in [Provider::Codex, Provider::ClaudeCode] {
+        assert!(!Access::Isolated.permits_local(kind));
+        assert!(Access::Local.permits_local(kind));
+    }
+}
+
+pub(super) fn resolve(kind: Provider, access: Access) -> Result<PathBuf> {
     let name = match kind {
         Provider::Codex => "codex",
         Provider::ClaudeCode => "claude",
     };
-    let key = format!(
-        "AIDESK_{}{}_BIN",
-        if remote { "REMOTE_" } else { "" },
-        name.to_uppercase()
-    );
     let unavailable = || error("provider_unavailable");
-    if let Some(raw) = env::var_os(key) {
+    let configured = |raw: std::ffi::OsString| {
         let path = PathBuf::from(raw);
-        return executable(&path).then_some(path).ok_or_else(unavailable);
+        executable(&path).then_some(path).ok_or_else(unavailable)
+    };
+    let name_upper = name.to_uppercase();
+    if access != Access::Local {
+        // Never silently bypass a configured launcher, even if its path is invalid.
+        if let Some(raw) = env::var_os(format!("AIDESK_REMOTE_{name_upper}_BIN")) {
+            return configured(raw);
+        }
     }
-    // Remote runs must pass through a host-configured isolation launcher.
-    if remote {
+    if !access.permits_local(kind) {
         return Err(error("forbidden"));
+    }
+    if let Some(raw) = env::var_os(format!("AIDESK_{name_upper}_BIN")) {
+        return configured(raw);
     }
     for dir in
         env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute())
@@ -118,8 +145,8 @@ pub(super) fn resolve(kind: Provider, remote: bool) -> Result<PathBuf> {
     }
     Err(unavailable())
 }
-async fn probe(provider: Provider, remote: bool) -> ProviderInfo {
-    let path = resolve(provider, remote).ok();
+async fn probe(provider: Provider, access: Access) -> ProviderInfo {
+    let path = resolve(provider, access).ok();
     let mut info = ProviderInfo {
         provider,
         installed: path.is_some(),
@@ -167,10 +194,10 @@ async fn probe(provider: Provider, remote: bool) -> ProviderInfo {
     }
     info
 }
-pub async fn providers(remote: bool) -> Vec<ProviderInfo> {
+pub(super) async fn providers(access: Access) -> Vec<ProviderInfo> {
     let (a, b) = tokio::join!(
-        probe(Provider::Codex, remote),
-        probe(Provider::ClaudeCode, remote)
+        probe(Provider::Codex, access),
+        probe(Provider::ClaudeCode, access)
     );
     vec![a, b]
 }
