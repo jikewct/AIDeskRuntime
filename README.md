@@ -21,14 +21,16 @@ Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/
 git clone --recurse-submodules <AIDeskRuntime 仓库地址>
 cd AIDeskRuntime
 git -C third_party/remote-control apply ../../scripts/rc-project-service.patch
+git -C third_party/remote-control apply ../../scripts/rc-account-access.patch
 cargo build --workspace --locked
 ```
 
-当前锁定的 rc 提交尚未包含项目通信和大厅面板扩展。新检出的子模块需应用一次 [rc 补丁](scripts/rc-project-service.patch)，已应用的工作区跳过 `git apply`。
+当前锁定的 rc 提交需要[项目与大厅补丁](scripts/rc-project-service.patch)和[同账号授权补丁](scripts/rc-account-access.patch)。每个补丁只应用一次。之前已应用项目补丁的工作区只需应用第二个补丁。
 
 ```bash
 git submodule update --init --recursive
 git -C third_party/remote-control apply ../../scripts/rc-project-service.patch
+git -C third_party/remote-control apply ../../scripts/rc-account-access.patch
 cargo check --workspace --all-targets --locked
 cargo fmt -p aidesk-device -p aidesk-rc -p aidesk-runtime -p aidesk-server -p aidesk-relay -p aidesk-remote-control-tests -- --check
 ```

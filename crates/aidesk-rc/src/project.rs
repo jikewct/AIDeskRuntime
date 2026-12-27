@@ -8,6 +8,10 @@ const RESPONSE: usize = 4 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(20);
 
 impl RcService {
+    pub fn is_account_peer(&self, peer: &str) -> bool {
+        peer.parse().is_ok_and(|id| self.node.is_account_peer(&id))
+    }
+
     /// One bounded request per authenticated connection. The host decides access.
     pub fn serve_projects<F, Fut>(&self, handler: F) -> Result<()>
     where

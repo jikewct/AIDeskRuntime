@@ -101,7 +101,7 @@ let remote = open_project(&client, Some("0123456789"), "/srv/demo").await?;
 现有 [IPC](../apps/aidesk-runtime/src/ipc.rs) 仅监听本机回环地址。[设备服务](device-service.md) 可查询设备，[远控链路](runtime-command-architecture.md) 提供对端连接和授权。跨 Host 的项目请求使用 [rc 项目通道](../crates/aidesk-rc/src/project.rs)。
 
 1. 本机 Host 每次通过 DeviceService 查询设备码，确认账号有权访问并取得 `endpoint_id`。恢复已保存的选择时用 `expect_endpoint` 传入 `expected_endpoint_id`，若目标变化，停止调用并提示重新选择。
-2. rc 通过 `aidesk/project/1` 协议协商项目请求与响应。目标 Host 校验对端身份和项目访问授权后才允许读取或修改，设备在线或同账号不自动放行。目标机在启动时通过 `host --allow-projects <控制端 endpoint_id>` 单独授予全部项目和会话摘要管理权限，Host 退出时失效。AI 执行另行授权。
+2. rc 通过 `aidesk/project/1` 协议协商项目请求与响应。目标 Host 校验对端身份和项目访问授权后才允许读取或修改，同账号已绑定设备自动获得全部项目、会话及 AI 权限。仅在线不授予权限。其他设备可由目标机在启动时通过 `host --allow-projects <控制端 endpoint_id>` 单独授予全部项目和会话摘要管理权限，Host 退出时失效。AI 执行另行授权。
 3. 仅传递表内操作及业务参数，接收端拒绝携带路由字段的请求，直接调用本机 ProjectService，禁止二次转发。不暴露本机 IPC token，不拼接远程 shell 命令。
 4. 授权拒绝返回 `forbidden`。连接失败或旧版对端无法协商项目协议时返回 `network_error`。不回退到本机，不把离线当作空列表。创建会话超时后先刷新列表，禁止自动重发。遵守 IPC 的 64 KiB 请求和 4 MiB 响应限制，列表超限返回 `response_too_large`，不截断。
 

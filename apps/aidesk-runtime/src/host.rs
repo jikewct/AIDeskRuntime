@@ -19,7 +19,7 @@ impl Host {
         Self::start_with_projects(service, allowed, &[]).await
     }
 
-    /// Project access is explicit and lasts only for this Host invocation.
+    /// Explicit grants supplement account membership for this Host invocation.
     pub async fn start_with_projects(
         service: aidesk_device::DeviceService,
         allowed: &[String],
@@ -67,10 +67,12 @@ impl Host {
         let ai = api.ai.clone();
         let remote_projects = Arc::new(tokio::sync::RwLock::new(Some(api.clone())));
         let incoming = remote_projects.clone();
+        let node = Arc::downgrade(&rc);
         rc.serve_projects(move |peer, bytes| {
+            let member = node.upgrade().is_some_and(|rc| rc.is_account_peer(&peer));
             let incoming = incoming.clone();
-            let allowed = peers.contains(&peer);
-            let allow_ai = ai_peers.contains(&peer);
+            let allowed = member || peers.contains(&peer);
+            let allow_ai = member || ai_peers.contains(&peer);
             async move {
                 let gate = incoming.read().await;
                 crate::project_api::receive(gate.as_ref(), allowed, allow_ai, bytes).await
@@ -96,7 +98,10 @@ impl Host {
         let peer_refresh = tokio::spawn(async move {
             loop {
                 peers.refresh_account_peers().await;
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::select! {
+                    _ = peers.peers_changed.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
+                }
             }
         });
         Ok(Self {

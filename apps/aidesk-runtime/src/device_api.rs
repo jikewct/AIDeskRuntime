@@ -15,6 +15,7 @@ pub(crate) struct DeviceApi {
     pub(crate) node: std::sync::Weak<aidesk_rc::RcService>,
     service: Mutex<DeviceService>,
     requests: Mutex<()>,
+    pub(crate) peers_changed: tokio::sync::Notify,
     pub(crate) stop_requested: tokio::sync::Notify,
     identity: LocalDeviceInfo,
     origin: String,
@@ -37,6 +38,7 @@ impl DeviceApi {
             }),
             service: Mutex::new(service),
             requests: Mutex::new(()),
+            peers_changed: tokio::sync::Notify::new(),
             stop_requested: tokio::sync::Notify::new(),
             identity,
             origin,
@@ -111,6 +113,9 @@ impl DeviceApi {
                 let may_enroll = matches!(operation, Operation::Login(_) | Operation::BindDevice);
                 let result = self.account_request(&mut service, operation).await;
                 self.update_account(&service, may_enroll);
+                if may_enroll && result.is_ok() {
+                    self.peers_changed.notify_one();
+                }
                 if service.current_user().is_none()
                     || result
                         .as_ref()
@@ -175,6 +180,7 @@ impl DeviceApi {
             Operation::Unbind(p) => {
                 service.unbind_device(&p.device_code).await?;
                 self.sync_account_peers(&[])?;
+                self.peers_changed.notify_one();
                 Ok(Value::Null)
             }
             _ => unreachable!(),

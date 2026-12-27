@@ -63,7 +63,7 @@ enum Command {
     Devices,
     /// Initialize or show this Runtime's persistent device identity (no login required).
     Identity,
-    /// Run the communication node in the foreground (no login required).
+    /// Run the node. Verified same-account devices automatically receive full access.
     Host {
         /// Store sessions as plaintext under data-dir or use the OS keyring.
         #[arg(long, value_enum, default_value = "file")]
