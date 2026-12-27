@@ -10,3 +10,4 @@ node-ipc.json
 *.log
 /Microsoft/
 windows-*
+__pycache__/
