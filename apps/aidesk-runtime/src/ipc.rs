@@ -1,4 +1,6 @@
+#[cfg(test)]
 use crate::device_api::DeviceApi;
+use crate::runtime_api::RuntimeApi;
 use aidesk_rc::embedded::NodeRequest;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -41,7 +43,7 @@ impl Server {
         request: NodeRequest,
         key: &Path,
         endpoint_id: String,
-        devices: Arc<DeviceApi>,
+        api: Arc<RuntimeApi>,
     ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let mut token = [0; 32];
@@ -80,7 +82,7 @@ impl Server {
                     }
                 };
                 let handler = request.clone();
-                let devices = devices.clone();
+                let api = api.clone();
                 let mut closed = closing.subscribe();
                 connections.spawn(async move {
                     // Authenticate and bound the input before allowing a longer
@@ -95,7 +97,7 @@ impl Server {
                         stream.read_exact(&mut bytes).await?;
                         let request = String::from_utf8(bytes)?;
                         ensure!(
-                            is_device_request(&request) || request_allowed(&request),
+                            is_json_request(&request) || request_allowed(&request),
                             "unsupported local IPC request"
                         );
                         Ok::<_, anyhow::Error>(request)
@@ -105,11 +107,11 @@ impl Server {
                         request = read_request => request,
                     };
                     let Ok(Ok(request)) = request else { return };
-                    if is_device_request(&request) {
+                    if is_json_request(&request) {
                         // HTTP calls have their own deadlines. Do not cancel
                         // an accepted login/logout/write halfway through on a
                         // transport timeout or when stopping the listener.
-                        let reply = devices.request(&request).await;
+                        let reply = api.request(&request).await;
                         let _ = tokio::time::timeout(WAIT, async {
                             ensure!(reply.len() <= LIMIT, "local IPC reply too large");
                             stream.write_u32(reply.len() as u32).await?;
@@ -241,14 +243,14 @@ fn request_allowed(request: &str) -> bool {
 }
 
 fn request_wait(request: &str) -> Duration {
-    if is_device_request(request) {
+    if is_json_request(request) {
         Duration::from_secs(60)
     } else {
         aidesk_rc::embedded::request_timeout(request, WAIT)
     }
 }
 
-fn is_device_request(request: &str) -> bool {
+fn is_json_request(request: &str) -> bool {
     request.trim_start().starts_with('{')
 }
 
@@ -282,7 +284,7 @@ mod tests {
             }),
             &key,
             identity.endpoint_id.clone(),
-            Arc::new(DeviceApi::new(service)),
+            Arc::new(RuntimeApi::new(Arc::new(DeviceApi::new(service)))),
         )
         .await?;
         assert!(Client::load(&key, "other-identity").is_err());
@@ -374,7 +376,7 @@ mod tests {
             }),
             &identity.key_path,
             identity.endpoint_id.clone(),
-            Arc::new(DeviceApi::new(service)),
+            Arc::new(RuntimeApi::new(Arc::new(DeviceApi::new(service)))),
         )
         .await?;
         let request = tokio::task::spawn_blocking(move || {

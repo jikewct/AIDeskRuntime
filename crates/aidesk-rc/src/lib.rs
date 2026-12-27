@@ -10,6 +10,7 @@ pub use embedded::{LobbyDevice, LobbyDirectory};
 pub use remote_control::embedded;
 #[cfg(feature = "desktop")]
 pub use remote_control::embedded::desktop_bridge;
+mod project;
 mod terminal;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use remote_control::embedded::privacy_cover;

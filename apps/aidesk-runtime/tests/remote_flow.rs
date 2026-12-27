@@ -1,130 +1,90 @@
 mod common;
-use aidesk_device::LocalDeviceInfo;
-use aidesk_runtime::ExecOptions;
-use aidesk_runtime::{CopyOptions, ScreenshotOptions, UiAction};
-use aidesk_runtime::{Host, RuntimeClient};
-use anyhow::{Context, Result, ensure};
-use rc_ident::conn_code::ConnCode;
-use std::{
-    fs,
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
-    time::Duration,
-};
+#[path = "common/pair.rs"]
+mod pairing;
+use aidesk_runtime::{CopyOptions, ExecOptions, Host, RuntimeClient, ScreenshotOptions, UiAction};
+use anyhow::{Result, ensure};
+use pairing::{CODE, ask, controller_with_target, pair};
+use std::{fs, io::Write, time::Duration};
 use tokio::time::{sleep, timeout};
 
-// Pair through the authenticated rc wire protocol without exposing Host internals.
-fn ask(node: &LocalDeviceInfo, request: &str) -> Result<String> {
-    #[derive(serde::Deserialize)]
-    struct Descriptor {
-        address: SocketAddr,
-        token: [u8; 32],
-        endpoint_id: String,
-    }
-    let desc: Descriptor =
-        serde_json::from_slice(&fs::read(node.key_path.with_file_name("node-ipc.json"))?)?;
-    ensure!(desc.address.ip().is_loopback() && desc.endpoint_id == node.endpoint_id);
-    let mut socket = TcpStream::connect_timeout(&desc.address, Duration::from_secs(5))?;
-    socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-    socket.write_all(&desc.token)?;
-    socket.write_all(&(request.len() as u32).to_be_bytes())?;
-    socket.write_all(request.as_bytes())?;
-    let mut size = [0; 4];
-    socket.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size) as usize;
-    ensure!(size <= 4 * 1024 * 1024);
-    let mut response = vec![0; size];
-    socket.read_exact(&mut response)?;
-    String::from_utf8(response)?
-        .strip_prefix("ok\t")
-        .map(str::to_owned)
-        .context("test node request failed")
-}
+// Independent pairs use the same process-wide embedded rc state.
+static PAIR_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn pair(controller: &LocalDeviceInfo, host: &LocalDeviceInfo) -> Result<()> {
-    let issued = ask(host, "code")?;
-    let (mut code, _) = ConnCode::find(&issued).context("missing connection code")?;
-    code.addrs
-        .retain(|address| address.is_ipv4() && !address.ip().is_loopback());
-    ensure!(
-        !code.addrs.is_empty(),
-        "test requires a non-loopback IPv4 interface"
-    );
-    ask(controller, &format!("paste\t{}", code.encode()))?;
-    timeout(Duration::from_secs(20), async {
-        loop {
-            let snapshot = ask(controller, "peek")?;
-            if snapshot.lines().any(|line| {
-                let fields: Vec<_> = line.split('\t').collect();
-                fields.get(1) == Some(&host.endpoint_id.as_str())
-                    && fields.get(5) == Some(&"online")
-            }) {
-                return Ok::<_, anyhow::Error>(());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
-    Ok(())
-}
-
-const CODE: &str = "0123456789";
-
-// Only the account directory is simulated. Both rc nodes and the command are real.
-async fn controller_with_target(
-    path: &std::path::Path,
-    target: &LocalDeviceInfo,
-) -> Result<(
-    aidesk_device::DeviceService,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-)> {
-    use aidesk_device::{
-        AuthClient, ClientConfig, DeviceService, MemorySessionStore, SessionStore,
-    };
-    use axum::{Json, Router, routing::get};
-    use serde_json::json;
-    use std::{
-        sync::Arc,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    fs::create_dir_all(path)?;
-    fs::write(
-        path.join("settings.txt"),
-        "public_relays=0\nlan_visible=0\n",
-    )?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let mut config = ClientConfig::new(format!("http://{}", listener.local_addr()?));
-    config.use_proxy_env = false;
-    let client = AuthClient::new(config)?;
-    let store = Arc::new(MemorySessionStore::default());
-    let user =
-        json!({"id":"1","username":"alice","role":"user","status":"active","created_at":"now"});
-    store.save(
-        client.server_origin(),
-        &serde_json::from_value(json!({
-            "user": user, "access_token":"a".repeat(64),
-            "expires_at":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()+3600
-        }))?,
-    )?;
-    let device = json!({"id":"2","device_code":CODE,"name":"Target","platform":std::env::consts::OS,
-        "endpoint_id":target.endpoint_id,"runtime_version":"1","created_at":"now"});
-    let page = json!({"devices":[device],"next_cursor":null});
-    let app = Router::new()
-        .route("/api/v1/auth/me", get(move || async move { Json(user) }))
-        .route("/api/v1/devices", get(move || async move { Json(page) }))
-        .route(
-            "/api/v1/devices/0123456789",
-            get(move || async move { Json(device) }),
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_projects_require_separate_authorization() -> Result<()> {
+    let _pair = PAIR_TEST.lock().await;
+    for grant in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let target = common::service(&dir.path().join("target")).await?;
+        let target_id = target.local_device_info();
+        let (service, http) =
+            controller_with_target(&dir.path().join("controller"), &target_id).await?;
+        let id = service.local_device_info();
+        let controller = Host::start(service, &[]).await?;
+        let peers = std::slice::from_ref(&id.endpoint_id);
+        let host =
+            Host::start_with_projects(target, peers, if grant { peers } else { &[] }).await?;
+        pair(&id, &target_id).await?;
+        let client = RuntimeClient::connect(id.key_path.parent()).await?;
+        let remote = client
+            .projects(Some(CODE))
+            .expect_endpoint(&target_id.endpoint_id);
+        let wrong = client
+            .projects(Some(CODE))
+            .expect_endpoint(&id.endpoint_id)
+            .list()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong.downcast::<aidesk_runtime::RemoteError>()?.code,
+            "conflict"
         );
-    let http = tokio::spawn(async move { axum::serve(listener, app).await });
-    Ok((
-        DeviceService::with_data_dir(client, store, path).await?,
-        http,
-    ))
+        let result = remote.open(dir.path().to_str().unwrap()).await;
+        if grant {
+            let p = result?;
+            let s = remote.create_session(&p.id, Some("remote")).await?;
+            let denied = client
+                .ai(Some(CODE))
+                .session(&p.id, &s.id)
+                .events(0, 0)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                denied.downcast::<aidesk_runtime::RemoteError>()?.code,
+                "forbidden"
+            );
+            assert!(dir.path().join("target/projects.db").is_file());
+            assert!(!dir.path().join("controller/projects.db").exists());
+            assert!(
+                dir.path()
+                    .join(format!(".ai/sessions/{}.jsonl", s.id))
+                    .is_file()
+            );
+            assert_eq!(remote.list_sessions(&p.id).await?, vec![s]);
+            let local = RuntimeClient::connect(target_id.key_path.parent()).await?;
+            assert_eq!(local.projects(None).get(&p.id).await?, p);
+        } else {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast::<aidesk_runtime::RemoteError>()?
+                    .code,
+                "forbidden"
+            );
+            assert!(!dir.path().join("target/projects.db").exists());
+            assert!(!dir.path().join(".ai").exists());
+        }
+        assert!(client.projects(None).list().await?.is_empty());
+        controller.stop().await;
+        host.stop().await;
+        http.abort();
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_commands_use_local_ipc_and_enforce_host_authorization() -> Result<()> {
+    let _pair = PAIR_TEST.lock().await;
     let dir = tempfile::tempdir()?;
     let host_service = common::service(&dir.path().join("host")).await?;
     let host_id = host_service.local_device_info();

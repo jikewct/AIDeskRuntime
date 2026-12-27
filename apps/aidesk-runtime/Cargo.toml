@@ -13,12 +13,26 @@ aidesk-rc = { path = "../../crates/aidesk-rc" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 getrandom = "0.4"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util", "sync", "process"] }
+tokio-util = { version = "0.7", features = ["rt", "codec"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rc-ident.workspace = true
 axum = "0.8"
+
+[[test]]
+name = "ai_flow"
+harness = false

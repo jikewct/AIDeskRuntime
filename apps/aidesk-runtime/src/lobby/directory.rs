@@ -224,7 +224,7 @@ mod tests {
             Arc::new(|_| anyhow::bail!("unexpected rc request")),
             &identity.key_path,
             identity.endpoint_id.clone(),
-            api.clone(),
+            Arc::new(crate::runtime_api::RuntimeApi::new(api.clone())),
         )
         .await?;
         let state = RwLock::new(LobbyDirectory::default());

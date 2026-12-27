@@ -1,7 +1,8 @@
 //! Serialize foreground device operations and coordinate presence and account peers.
-mod protocol;
+pub(crate) mod protocol;
+use crate::runtime_api::{ApiError, METHODS, VERSION};
 use aidesk_device::{DeviceService, Error, LocalDeviceInfo};
-use protocol::{ApiError, METHODS, Operation, VERSION};
+use protocol::Operation;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -45,6 +46,21 @@ impl DeviceApi {
 
     pub(crate) fn identity(&self) -> &LocalDeviceInfo {
         &self.identity
+    }
+
+    pub(crate) async fn resolve_endpoint(&self, device_code: String) -> Result<String, ApiError> {
+        let device = self
+            .execute(Operation::Get(protocol::Code {
+                device_code: device_code.clone(),
+            }))
+            .await?;
+        if device["device_code"] != device_code {
+            return Err(ApiError::new("protocol_error", "Unexpected device code"));
+        }
+        device["endpoint_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| ApiError::new("protocol_error", "Missing endpoint ID"))
     }
 
     async fn execute(&self, operation: Operation) -> std::result::Result<Value, ApiError> {

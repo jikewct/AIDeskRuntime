@@ -7,7 +7,7 @@ Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/
 
 | 路径 | 用途 |
 | --- | --- |
-| `apps/aidesk-runtime` | 设备端 Runtime 入口 |
+| `apps/aidesk-runtime` | 设备端 Runtime 入口，见 [ProjectService 设计](docs/project-service.md) 和 [AIService 方案](docs/ai-service.md) |
 | `apps/aidesk-server` | MySQL 账号与设备服务，详见 [服务说明](apps/aidesk-server/README.md) 及 [设备接口](apps/aidesk-server/DEVICES.md) |
 | `apps/aidesk-relay` | 直接转调 rc-relay CLI 的中继入口 |
 | `crates/aidesk-rc` | RcService，使用 DeviceService 身份管理嵌入式 Node 启停 |
@@ -20,13 +20,15 @@ Runtime 已接入账号、设备管理 CLI、前台通信节点 `host`、`exec`/
 ```bash
 git clone --recurse-submodules <AIDeskRuntime 仓库地址>
 cd AIDeskRuntime
+git -C third_party/remote-control apply ../../scripts/rc-project-service.patch
 cargo build --workspace --locked
 ```
 
-已有 checkout 可初始化依赖。
+当前锁定的 rc 提交尚未包含项目通信和大厅面板扩展。新检出的子模块需应用一次 [rc 补丁](scripts/rc-project-service.patch)，已应用的工作区跳过 `git apply`。
 
 ```bash
 git submodule update --init --recursive
+git -C third_party/remote-control apply ../../scripts/rc-project-service.patch
 cargo check --workspace --all-targets --locked
 cargo fmt -p aidesk-device -p aidesk-rc -p aidesk-runtime -p aidesk-server -p aidesk-relay -p aidesk-remote-control-tests -- --check
 ```

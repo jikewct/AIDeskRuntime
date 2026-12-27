@@ -13,5 +13,7 @@ pub use service::{DeviceService, LoginResult};
     any(target_os = "macos", windows, target_os = "linux")
 ))]
 pub use storage::KeyringSessionStore;
-pub use storage::{FileSessionStore, MemorySessionStore, SessionStore, StorageError};
+pub use storage::{
+    FileSessionStore, MemorySessionStore, SessionStore, StorageError, private_temp_file,
+};
 pub use types::{Device, LocalDeviceInfo, Session, User};

@@ -178,6 +178,66 @@ LAN 发现保持关闭；插件、驱动、系统服务、自启动、rc 更新�
 平台权限和远程桌面要求与下文的 `view` 相同，接收桌面操作的节点需启用 `desktop`。
 
 <a id="rust-remote"></a>
+## 项目和 AI 会话
+
+启动 Host 后即可在大厅展开“项目与 AI 会话”，或用以下命令管理项目。目录须已存在，不要求 Git。项目和会话 ID 均取自上一条命令返回的 JSON。
+
+```powershell
+adrt project open "E:\work\demo"
+adrt project list
+adrt project rename <项目ID> "演示"
+adrt project session create <项目ID> --title "检查启动流程"
+adrt project session list <项目ID>
+adrt project session get <项目ID> <会话ID>
+adrt project session rename <项目ID> <会话ID> "启动流程"
+adrt project session remove <项目ID> <会话ID>
+adrt project remove <项目ID>
+```
+
+移除项目只隐藏索引。重新打开目录会恢复项目及未移除的会话。创建会话不会调用模型，首次发送消息时选择提供方。
+
+Host 在 `<data-dir>/projects.db` 中用 SQLite 保存项目和会话元数据。新会话的正文文件位于 `<项目目录>/.ai/sessions/<session_id>.jsonl`，初始为空。移除会话会隐藏索引，保留正文。远程项目的数据库和正文都在目标设备上。备份时需要同时保留数据库和各项目的 `.ai` 目录，分享项目时请留意其中的对话内容。
+
+升级后首次调用项目接口会自动导入旧版 `projects.json`。导入成功后保留旧文件作为备份，后续只读写 SQLite 索引。旧版没有保存聊天正文，迁移时不会向旧项目目录批量写入空文件。
+
+远程使用时，控制端运行 `adrt identity` 查看自己的 `endpoint_id`。在目标机启动 Host 时用 `adrt host --allow-projects <控制端endpoint_id>` 授权该设备管理全部项目及会话摘要。可重复指定，该授权随 Host 退出失效。已有 `--allow` 不包含项目授权。控制端登录后可通过设备目录中的目标设备码调用。
+
+```bash
+adrt project --device 0123456789 open /srv/demo
+adrt project --device 0123456789 list
+adrt project --device 0123456789 session list <项目ID>
+```
+
+Rust 使用 `client.projects(None)` 或 `client.projects(Some("0123456789"))`。恢复已保存的远程选择时可追加 `.expect_endpoint(&endpoint_id)` 校验目标。详见 [ProjectService](../../docs/project-service.md) 和 [IPC](IPC.md)。
+
+## AI 对话
+
+在项目所在设备安装 Codex 或 Claude Code，并以运行 Host 的用户完成该 CLI 的登录。启动 Host 后可从大厅的“项目与 AI 会话”打开会话，选择提供方，发送消息或停止生成。发出请求可能产生提供方费用。
+
+```powershell
+adrt ai providers
+$p = adrt project open "E:\work\demo" | ConvertFrom-Json
+$s = adrt project session create $p.id --title "项目结构" | ConvertFrom-Json
+$turn = adrt ai send $p.id $s.id --provider codex "从哪里启动？" | ConvertFrom-Json
+adrt ai status $p.id $s.id
+adrt ai events $p.id $s.id --after-seq 0 --wait-ms 1000
+adrt ai cancel $p.id $s.id $turn.turn_id
+```
+
+Claude Code 首次发送使用 `--provider claude_code`。续聊省略 `--provider`。切换提供方请新建会话。发送支持 `--model` 和 `--turn-id <UUID>`，也可省略末尾文本并通过标准输入传入。要避免消息进入命令历史，优先使用标准输入。
+
+`send` 返回受理结果。用 `events` 返回的 `next_seq` 作为下一次 `--after-seq`，连续读取至本轮出现 `turn.completed`、`turn.failed`、`turn.cancelled` 或 `turn.interrupted`。连接失败时先查询状态，重试相同请求须复用原轮次 ID。每台 Host 同时最多执行四轮，每个会话最多一轮。关闭窗口不会中止任务。
+
+Host 从绝对 PATH 目录查找本机 CLI，也可在启动前设置 `AIDESK_CODEX_BIN` 或 `AIDESK_CLAUDE_BIN` 指向可信可执行文件的绝对路径。Windows 使用原生 exe，支持常见 npm 原生二进制目录。版本探测不触发登录，`auth_state=unknown` 表示未核验登录。只在可信项目内使用，提供方本身可能在用户目录保留上下文。
+
+### 远程访问
+
+目标机使用 `adrt host --allow-projects <控制端endpoint_id> --allow-ai <同一endpoint_id>` 同时授权。授权覆盖该 Host 的全部项目、对话正文、发送和取消权限，随 Host 退出失效。控制端可执行 `adrt ai --device 0123456789 status <项目ID> <会话ID>`。恢复已保存的设备可加 `--expected-endpoint-id`。
+
+远程发送默认关闭。目标机管理员需为对应提供方配置 `AIDESK_REMOTE_CODEX_BIN` 或 `AIDESK_REMOTE_CLAUDE_BIN`，指向已隔离的可信启动程序。它需要接受与官方 CLI 一致的参数及标准输入输出协议，在传入的工作目录内只读执行，限制工作区外访问、命令、hooks 和外部工具，并为连续调用保留同一用户的原生上下文。Runtime 不提供或验证外部沙箱，不能用未隔离的普通 CLI 代替。未配置时仍可授权查看历史，远程发送返回 `forbidden`。
+
+详见 [AIService](../../docs/ai-service.md) 和 [IPC 协议](IPC.md)。
+
 ## Rust 远控接口
 
 从 `RuntimeClient::connect` 连接本机 Host，再用 `client.remote()` 按设备码操作目标。下表中的方法都需要 `.await`，返回值省略了外层 `anyhow::Result`。

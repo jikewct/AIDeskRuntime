@@ -208,7 +208,11 @@ impl RuntimeClient {
         self.request("device.heartbeat.status", json!({})).await
     }
 
-    async fn request<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+    pub(crate) async fn request<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T> {
         let ipc = self.ipc.clone();
         let method = method.to_owned();
         // Transport failures are never automatically retried: a write may have committed.

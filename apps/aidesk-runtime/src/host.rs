@@ -5,6 +5,8 @@ use anyhow::Result;
 use std::sync::Arc;
 
 pub struct Host {
+    remote_projects: Arc<tokio::sync::RwLock<Option<Arc<crate::runtime_api::RuntimeApi>>>>,
+    ai: Arc<crate::ai_service::AIService>,
     rc: Arc<RcService>,
     devices: Arc<DeviceApi>,
     ipc: crate::ipc::Server,
@@ -14,6 +16,42 @@ pub struct Host {
 
 impl Host {
     pub async fn start(service: aidesk_device::DeviceService, allowed: &[String]) -> Result<Self> {
+        Self::start_with_projects(service, allowed, &[]).await
+    }
+
+    /// Project access is explicit and lasts only for this Host invocation.
+    pub async fn start_with_projects(
+        service: aidesk_device::DeviceService,
+        allowed: &[String],
+        project_peers: &[String],
+    ) -> Result<Self> {
+        Self::start_with_ai(service, allowed, project_peers, &[]).await
+    }
+
+    pub async fn start_with_ai(
+        service: aidesk_device::DeviceService,
+        allowed: &[String],
+        project_peers: &[String],
+        ai_peers: &[String],
+    ) -> Result<Self> {
+        let ai_peers = ai_peers
+            .iter()
+            .map(|p| {
+                p.parse::<aidesk_rc::embedded::EndpointId>()
+                    .map(|p| p.to_string())
+            })
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let peers = project_peers
+            .iter()
+            .map(|peer| {
+                peer.parse::<aidesk_rc::embedded::EndpointId>()
+                    .map(|p| p.to_string())
+            })
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        anyhow::ensure!(
+            ai_peers.is_subset(&peers),
+            "--allow-ai also requires --allow-projects for the same endpoint"
+        );
         let mut devices = DeviceApi::new(service);
         // Acquire the node identity lock before publishing the descriptor, so a
         // duplicate launch cannot overwrite another host's live IPC endpoint.
@@ -25,12 +63,25 @@ impl Host {
         let rc = Arc::new(RcService::start_with_allowed(&node_identity, allowed).await?);
         devices.node = Arc::downgrade(&rc);
         let devices = Arc::new(devices);
+        let api = Arc::new(crate::runtime_api::RuntimeApi::new(devices.clone()));
+        let ai = api.ai.clone();
+        let remote_projects = Arc::new(tokio::sync::RwLock::new(Some(api.clone())));
+        let incoming = remote_projects.clone();
+        rc.serve_projects(move |peer, bytes| {
+            let incoming = incoming.clone();
+            let allowed = peers.contains(&peer);
+            let allow_ai = ai_peers.contains(&peer);
+            async move {
+                let gate = incoming.read().await;
+                crate::project_api::receive(gate.as_ref(), allowed, allow_ai, bytes).await
+            }
+        })?;
         devices.set_peer_sync(Some(rc.account_peer_sync()));
         let ipc = match crate::ipc::Server::start(
             rc.request_handler(),
             &node_identity.key_path,
             rc.endpoint_id(),
-            devices.clone(),
+            api,
         )
         .await
         {
@@ -49,6 +100,8 @@ impl Host {
             }
         });
         Ok(Self {
+            ai,
+            remote_projects,
             peer_refresh,
             rc,
             devices,
@@ -67,8 +120,11 @@ impl Host {
     }
 
     pub async fn stop(self) {
+        self.ai.stop();
         self.peer_refresh.abort();
-        tokio::join!(self.ipc.stop(), self.heartbeat.stop());
+        // Let accepted remote writes finish before releasing the node identity lock.
+        self.remote_projects.write().await.take();
+        tokio::join!(self.ipc.stop(), self.heartbeat.stop(), self.ai.drain());
         self.devices.set_peer_sync(None);
         self.rc.stop().await;
     }
@@ -76,6 +132,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.ai.stop();
         self.peer_refresh.abort();
     }
 }

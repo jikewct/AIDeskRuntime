@@ -1,16 +1,26 @@
 //! Desktop UI attached to a separately started Host.
 mod directory;
+mod projects;
 
 use crate::RuntimeClient;
 use aidesk_rc::embedded::{self, LobbyOptions};
 use anyhow::Result;
 use std::sync::Arc;
 
-fn options(client: RuntimeClient, directory: &directory::Directory) -> LobbyOptions {
+fn options(
+    client: RuntimeClient,
+    directory: &directory::Directory,
+    runtime: &tokio::runtime::Runtime,
+) -> LobbyOptions {
     let state = directory.state.clone();
     let refresh = directory.refresh.clone();
     let connected = refresh.clone();
     LobbyOptions {
+        panel: Some(projects::panel(
+            runtime.handle().clone(),
+            client.clone(),
+            state.clone(),
+        )),
         key: client.identity().key_path.clone(),
         connect: Arc::new(move || {
             connected.notify_one();
@@ -26,7 +36,7 @@ fn options(client: RuntimeClient, directory: &directory::Directory) -> LobbyOpti
 /// The native event loop runs on the main thread, outside Tokio.
 pub fn run(runtime: &tokio::runtime::Runtime, client: RuntimeClient) -> Result<()> {
     let directory = directory::Directory::start(runtime, client.clone());
-    embedded::lobby(options(client, &directory))
+    embedded::lobby(options(client, &directory, runtime))
 }
 
 #[cfg(test)]
@@ -60,7 +70,7 @@ mod tests {
         {
             let client = runtime.block_on(RuntimeClient::connect(Some(dir.path())))?;
             let directory = directory::Directory::start(&runtime, client.clone());
-            let lobby = options(client, &directory);
+            let lobby = options(client, &directory, &runtime);
             let request = (lobby.connect)()?;
             embedded::check_node(&request)?;
             assert!(request("peek")?.contains(&host.endpoint_id()));

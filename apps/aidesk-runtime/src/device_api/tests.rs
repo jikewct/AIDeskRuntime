@@ -233,7 +233,7 @@ impl Fixture {
             Arc::new(|line| Ok(format!("ok\t{line}"))),
             &identity.key_path,
             identity.endpoint_id,
-            api.clone(),
+            Arc::new(crate::runtime_api::RuntimeApi::new(api.clone())),
         )
         .await?;
         Ok(Self {
@@ -280,6 +280,33 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.http.abort();
     }
+}
+
+#[tokio::test]
+async fn project_ipc_rejects_malformed_routes_and_unknown_fields() -> Result<()> {
+    let f = Fixture::new().await?;
+    for params in [
+        json!({"device_code":null}),
+        json!({"device_code":123}),
+        json!({"device_code":"123"}),
+        json!({"expected_endpoint_id":"id"}),
+        json!({"extra":true}),
+        json!([]),
+    ] {
+        assert_eq!(
+            f.call("project.list", params).await?["error"]["code"],
+            "invalid_params"
+        );
+    }
+    assert_eq!(
+        f.call("project.unknown", json!({})).await?["error"]["code"],
+        "method_not_found"
+    );
+    assert_eq!(
+        f.call("project.list", json!({})).await?["result"],
+        json!([])
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -99,9 +99,7 @@ impl SessionStore for FileSessionStore {
         self.prepare()?;
         let path = self.path(scope);
         check_path(&path, false)?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.directory)?;
-        #[cfg(windows)]
-        restrict_owner(temp.path())?;
+        let mut temp = private_temp_file(&self.directory)?;
         serde_json::to_writer(&mut temp, session).map_err(|_| StorageError::Unavailable)?;
         temp.as_file().sync_all()?;
         temp.persist(path).map_err(|_| StorageError::Unavailable)?;
@@ -118,6 +116,14 @@ impl SessionStore for FileSessionStore {
         }
         Ok(())
     }
+}
+
+/// Prepare an owner-only file before writing any private Runtime data.
+pub fn private_temp_file(directory: &Path) -> Result<tempfile::NamedTempFile, StorageError> {
+    let temp = tempfile::NamedTempFile::new_in(directory)?;
+    #[cfg(windows)]
+    restrict_owner(temp.path())?;
+    Ok(temp)
 }
 
 #[cfg(windows)]

@@ -7,10 +7,12 @@ use clap::{Parser, Subcommand};
 use remote::Remote;
 use std::{path::PathBuf, sync::Arc};
 
+mod ai;
 mod copy;
 mod desktop;
 #[cfg(feature = "desktop")]
 mod desktop_bridge;
+mod project;
 mod remote;
 mod terminal;
 mod view;
@@ -43,6 +45,10 @@ enum SessionBackend {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Send messages, read events and cancel AI turns.
+    Ai(ai::Args),
+    /// Manage projects and their AI sessions on one device.
+    Project(project::Args),
     RegisterAccount {
         #[arg(long)]
         username: String,
@@ -65,6 +71,12 @@ enum Command {
         /// Persistently authorize this controller endpoint ID (repeatable).
         #[arg(long)]
         allow: Vec<String>,
+        /// Grant this endpoint access to all projects and AI session summaries for this run (repeatable).
+        #[arg(long)]
+        allow_projects: Vec<String>,
+        /// Grant this endpoint AI transcript and turn access (also requires --allow-projects).
+        #[arg(long)]
+        allow_ai: Vec<String>,
     },
     /// Check the local Host over IPC without contacting the account server.
     HostStatus,
@@ -156,6 +168,8 @@ fn main() -> Result<()> {
         Command::HostStop => runtime.block_on(stop_host(cli.data_dir)),
         Command::Host {
             allow,
+            allow_projects,
+            allow_ai,
             session_store,
         } => {
             let run = move || {
@@ -164,6 +178,8 @@ fn main() -> Result<()> {
                     cli.no_proxy,
                     cli.data_dir,
                     allow,
+                    allow_projects,
+                    allow_ai,
                     session_store,
                 ))
             };
@@ -197,6 +213,8 @@ async fn run_host(
     no_proxy: bool,
     data_dir: Option<PathBuf>,
     allow: Vec<String>,
+    allow_projects: Vec<String>,
+    allow_ai: Vec<String>,
     session_store: SessionBackend,
 ) -> Result<()> {
     let mut config = ClientConfig::new(server);
@@ -209,7 +227,7 @@ async fn run_host(
     };
     let service = DeviceService::with_data_dir(client, store, dir).await?;
     let shutdown = host_shutdown_signal()?;
-    let host = Host::start(service, &allow).await?;
+    let host = Host::start_with_ai(service, &allow, &allow_projects, &allow_ai).await?;
     eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
     let result = tokio::select! {
         result = shutdown => result,
@@ -263,6 +281,8 @@ async fn run_account(cli: Cli) -> Result<()> {
         rpassword::prompt_password("Account password (12-128 characters): ")
     };
     match cli.command {
+        Command::Project(args) => args.run(&host).await,
+        Command::Ai(args) => args.run(&host).await,
         Command::RegisterAccount { username } => {
             print_json(host.register(&username, &password()?).await?)
         }

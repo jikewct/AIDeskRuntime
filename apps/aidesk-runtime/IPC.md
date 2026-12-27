@@ -67,6 +67,25 @@ Runtime JSON API，使用独立的 API 版本号；rc 的 `ipc-version` 仍表�
 | `device.unbind` | `device_code` | `null`；解除账号绑定 |
 | `device.heartbeat` | `{}` | 使用本机身份签名发送一次心跳，返回设备资料 |
 | `device.heartbeat.status` | `{}` | 自动心跳的 `state`、`device_code`、`last_success_at`（Unix 秒或 null）、`error`（错误码或 null），无需登录 |
+| `project.open` | `path` | 新登记或已存在的项目 |
+| `project.list` | `{}` | 项目数组 |
+| `project.get` | `project_id` | 项目 |
+| `project.rename` | `project_id`, `name` | 更新后的项目 |
+| `project.remove` | `project_id` | `null`，隐藏项目 |
+| `project.session.create` | `project_id`, `title?` | AI 会话摘要 |
+| `project.session.list` | `project_id` | AI 会话摘要数组 |
+| `project.session.get` | `project_id`, `session_id` | AI 会话摘要 |
+| `project.session.rename` | `project_id`, `session_id`, `title` | 更新后的摘要 |
+| `project.session.remove` | `project_id`, `session_id` | `null`，隐藏会话 |
+| `ai.providers` | `{}` | 目标机可用的提供方、版本、能力和登录探测状态 |
+| `ai.send` | `project_id`, `session_id`, `turn_id` UUID, `text`, `provider?`, `model?` | `{turn_id,provider,state}`，首次发送必须指定 `codex` 或 `claude_code` |
+| `ai.status` | `project_id`, `session_id` | `{provider,active_turn_id,last_turn_id,state,last_seq,error_code}` |
+| `ai.events` | `project_id`, `session_id`, `after_seq?`, `wait_ms?`, `limit?` | `{events,next_seq,has_more}`，默认从 0 开始、不等待、最多 100 条，最大等待 5000 毫秒和 500 条 |
+| `ai.cancel` | `project_id`, `session_id`, `turn_id` | `{turn_id,provider,state}`，重复取消同一轮不会影响后续轮次 |
+
+`ai.*` 与项目方法共享设备路由字段，另需 [AI 授权](README.md#远程访问)。请求 `id` 仅用于匹配响应。每次新发送使用新的 `turn_id`，同会话、同轮次、同内容的重试返回原状态，输入冲突返回 `conflict`。已受理的错误通过终态事件和状态接口返回。详见 [AIService 事件和错误码](../../docs/ai-service.md)。
+
+所有 `project.*` 方法默认操作本机，附加 `device_code` 字符串可指定远程设备。远程请求可附加 `expected_endpoint_id`，身份不符返回 `conflict`。路径由目标 Host 解析，必须为绝对目录路径。目录不可用或创建会话时无法写入项目的 `.ai/sessions` 目录返回 `path_unavailable`，SQLite 索引读写或旧数据导入失败返回 `project_store_error`。会话接口只返回元数据。数据结构及调用示例见 [ProjectService](../../docs/project-service.md)。
 
 `device.code` 和 `device.bind` 的平台和 Runtime 版本由本机生成，不接受外部密钥或 endpoint ID。
 签名接口只允许 DeviceService 的设备挑战流程，不提供通用签名。
