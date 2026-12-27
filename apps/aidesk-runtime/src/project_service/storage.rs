@@ -24,8 +24,16 @@ pub(super) fn connect(path: &Path) -> Result<Connection> {
         }
         _ => return Err(storage_error()),
     }
+    // SQLite NOFOLLOW also rejects symlinked ancestors (e.g. /var on macOS).
+    // Resolve the directory only, keeping the database leaf protected.
+    #[cfg(unix)]
+    let db_path = fs::canonicalize(path.parent().ok_or_else(storage_error)?)
+        .map_err(|_| storage_error())?
+        .join(path.file_name().ok_or_else(storage_error)?);
+    #[cfg(not(unix))]
+    let db_path = path;
     let mut db = Connection::open_with_flags(
-        path,
+        db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     db.pragma_update(None, "foreign_keys", true)?;

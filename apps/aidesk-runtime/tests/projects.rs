@@ -213,3 +213,30 @@ async fn corrupted_index_is_not_overwritten() -> Result<()> {
     host.stop().await;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_index_accepts_linked_parent_but_rejects_linked_database() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("data");
+    let alias = root.path().join("alias");
+    fs::create_dir(&data)?;
+    symlink(&data, &alias)?;
+    let host = Host::start(common::service(&alias).await?, &[]).await?;
+    let client = RuntimeClient::connect(Some(&alias)).await?;
+    assert!(client.projects(None).list().await?.is_empty());
+    host.stop().await;
+    let db = data.join("projects.db");
+    let saved = data.join("saved.db");
+    fs::rename(&db, &saved)?;
+    symlink(&saved, &db)?;
+    let host = Host::start(common::service(&alias).await?, &[]).await?;
+    let client = RuntimeClient::connect(Some(&alias)).await?;
+    assert_eq!(
+        code(client.projects(None).list().await.unwrap_err()),
+        "project_store_error"
+    );
+    host.stop().await;
+    Ok(())
+}
