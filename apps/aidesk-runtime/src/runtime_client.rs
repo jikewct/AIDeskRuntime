@@ -75,10 +75,7 @@ pub struct RuntimeClient {
 
 impl RuntimeClient {
     pub async fn connect(data_dir: Option<&Path>) -> Result<Self> {
-        let dir = match data_dir {
-            Some(dir) => dir.to_owned(),
-            None => aidesk_device::default_data_dir()?,
-        };
+        let dir = aidesk_device::resolve_data_dir(data_dir)?;
         tokio::task::spawn_blocking(move || Self::from_key(dir.join("device.key"))).await?
     }
 

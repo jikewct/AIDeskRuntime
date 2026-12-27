@@ -169,7 +169,8 @@ impl DeviceService {
 
     /// Only verify with the server when credentials change.
     pub async fn sync_session(&mut self) -> Result<Option<&User>, Error> {
-        let Some(mut session) = self.load().await? else {
+        let stored = self.load().await.inspect_err(|_| self.session = None)?;
+        let Some(mut session) = stored else {
             self.session = None;
             return Ok(None);
         };
@@ -222,8 +223,13 @@ impl DeviceService {
 
     /// Revoke the session, keeping device identity and presence intact.
     pub async fn logout(&mut self) -> Result<(), Error> {
-        if self.sync_session().await?.is_none() {
-            return Ok(());
+        match self.sync_session().await {
+            // Only an explicit logout discards an unreadable session. There is
+            // no usable token to revoke in this case.
+            Err(Error::Storage(StorageError::InvalidData)) => return self.clear().await,
+            Err(error) => return Err(error),
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) => {}
         }
         let result = self.client.logout(&self.session()?).await;
         match result {

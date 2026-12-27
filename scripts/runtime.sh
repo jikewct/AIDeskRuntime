@@ -8,7 +8,7 @@ usage() {
 }
 
 (( $# <= 2 )) || usage
-dir="$HOME/.aidesk"
+dir="${AIDESK_DATA_DIR:-$HOME/.aidesk/aidesk}"
 action=start
 case ${1-} in
     start|stop) (( $# == 1 )) || usage; action=$1 ;;
@@ -25,6 +25,10 @@ if ! "$bin" host-stop --help &>/dev/null || ( [[ $action == start ]] && ! "$bin"
     exit 1
 fi
 
+case $dir in
+    '~') dir="$HOME" ;;
+    '~/'*) dir="$HOME/${dir:2}" ;;
+esac
 case $dir in
     /*) export AIDESK_DATA_DIR="$dir" ;;
     *)  export AIDESK_DATA_DIR="$PWD/$dir" ;;

@@ -52,3 +52,40 @@ fn cli_reports_corrupt_identity_without_replacing_it() -> Result<()> {
     ensure!(fs::read(path)? == b"broken");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn default_and_literal_home_use_the_same_identity() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let run = |env: Option<&str>, args: &[&str]| -> Result<serde_json::Value> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aidesk-runtime"));
+        cmd.current_dir(home.path())
+            .env("HOME", home.path())
+            .env_remove("AIDESK_DATA_DIR");
+        if let Some(value) = env {
+            cmd.env("AIDESK_DATA_DIR", value);
+        }
+        let out = cmd.args(args).arg("identity").output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let default = run(None, &[])?;
+    ensure!(
+        default["key_path"]
+            == home
+                .path()
+                .join(".aidesk/aidesk/device.key")
+                .to_str()
+                .unwrap()
+    );
+    ensure!(run(Some("~/.aidesk/aidesk"), &[])? == default);
+    ensure!(run(Some("~/other"), &["--data-dir", "~/.aidesk/aidesk"])? == default);
+    ensure!(run(Some("~/another host"), &[])? != default);
+    ensure!(home.path().join("another host/device.key").is_file());
+    ensure!(!home.path().join("~").exists());
+    Ok(())
+}

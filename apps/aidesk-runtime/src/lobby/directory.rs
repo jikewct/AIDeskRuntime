@@ -49,15 +49,30 @@ impl Drop for Directory {
     }
 }
 
-async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
+async fn load(state: &RwLock<LobbyDirectory>, client: &RuntimeClient) -> Result<LobbyDirectory> {
     let endpoint_id = &client.identity().endpoint_id;
+    // Publish the local identity before waiting on the account server.
+    let status = client.status().await?;
+    let local_code = status.device_code;
+    {
+        let mut snapshot = state.write().unwrap();
+        snapshot.local_device_code.clone_from(&local_code);
+        snapshot.signed_out = status.user.is_none();
+    }
     let result = client.directory().await;
-    let heartbeat = client.status().await?.heartbeat;
-    let local_code = heartbeat.device_code;
-    let local_status = local_code
+    let local_device_code = local_code.or_else(|| {
+        result
+            .as_ref()
+            .ok()?
+            .devices
+            .iter()
+            .find(|device| &device.endpoint_id == endpoint_id)
+            .map(|device| device.device_code.clone())
+    });
+    let local_status = local_device_code
         .as_ref()
         .map(|code| format!("本机设备号 {code}"))
-        .unwrap_or_else(|| match heartbeat.state.as_str() {
+        .unwrap_or_else(|| match status.heartbeat.state.as_str() {
             "retrying" | "error" => "暂时无法获取本机设备号，正在重试连接服务器".into(),
             _ => "正在获取本机设备号…".into(),
         });
@@ -68,6 +83,8 @@ async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
                 return Err(error);
             };
             return Ok(LobbyDirectory {
+                local_device_code,
+                signed_out: remote.code == "not_authenticated" || status.user.is_none(),
                 message: format!(
                     "{local_status} · {}",
                     match remote.code.as_str() {
@@ -84,16 +101,6 @@ async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
         }
     };
     let username = directory.user.username;
-    let local_code = local_code
-        .or_else(|| {
-            directory
-                .devices
-                .iter()
-                .find(|device| &device.endpoint_id == endpoint_id)
-                .map(|device| device.device_code.clone())
-        })
-        .map(|code| format!("本机设备号 {code}"))
-        .unwrap_or(local_status);
     let devices = directory
         .devices
         .iter()
@@ -106,8 +113,10 @@ async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
         })
         .collect::<Vec<_>>();
     Ok(LobbyDirectory {
+        local_device_code,
+        signed_out: false,
         message: format!(
-            "账号 {username} · {local_code} · {} 台设备 · 每 15 秒刷新",
+            "账号 {username} · {local_status} · {} 台设备 · 每 15 秒刷新",
             devices.len()
         ),
         devices,
@@ -117,20 +126,21 @@ async fn load(client: &RuntimeClient) -> Result<LobbyDirectory> {
 
 async fn update(state: &RwLock<LobbyDirectory>, client: &RuntimeClient) {
     state.write().unwrap().refreshing = true;
-    let directory = match tokio::time::timeout(Duration::from_secs(30), load(client)).await {
-        Ok(Ok(directory)) => directory,
-        Ok(Err(_)) => LobbyDirectory {
-            message: "无法读取 Runtime 账号设备，请检查 host 状态后重试".into(),
-            ..Default::default()
-        },
-        Err(_) => LobbyDirectory {
-            message: "账号设备刷新超时，请稍后重试".into(),
-            ..Default::default()
-        },
-    };
-    // Clear account metadata on errors instead of displaying a stale account's
-    // devices after credentials are revoked or replaced. Local rc peers remain.
-    *state.write().unwrap() = directory;
+    let result = tokio::time::timeout(Duration::from_secs(30), load(state, client)).await;
+    let mut snapshot = state.write().unwrap();
+    match result {
+        Ok(Ok(directory)) => *snapshot = directory,
+        failure => {
+            // Discard stale account metadata, keeping the independently obtained local code.
+            snapshot.devices.clear();
+            snapshot.refreshing = false;
+            snapshot.message = if failure.is_err() {
+                "账号设备刷新超时，请稍后重试".into()
+            } else {
+                "无法读取 Runtime 账号设备，请检查 host 状态后重试".into()
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -225,6 +235,11 @@ mod tests {
         });
         let host = RuntimeClient::connect(Some(dir.path())).await?;
         update(&state, &host).await;
+        assert!(!state.read().unwrap().signed_out);
+        assert_eq!(
+            state.read().unwrap().local_device_code.as_deref(),
+            Some("0000000001")
+        );
         assert_eq!(state.read().unwrap().devices.len(), 2);
         assert_eq!(state.read().unwrap().devices[0].device_code, "0000000001");
         assert!(state.read().unwrap().message.contains("alice"));
@@ -237,6 +252,11 @@ mod tests {
         );
         update(&state, &host).await;
         assert!(state.read().unwrap().devices.is_empty());
+        assert!(state.read().unwrap().signed_out);
+        assert_eq!(
+            state.read().unwrap().local_device_code.as_deref(),
+            Some("0000000001")
+        );
         assert!(state.read().unwrap().message.contains("adrt login"));
         assert!(
             state
@@ -249,6 +269,11 @@ mod tests {
         // A missing shared session never queries the HTTP directory.
         update(&state, &host).await;
         assert!(state.read().unwrap().devices.is_empty());
+        assert!(state.read().unwrap().signed_out);
+        assert_eq!(
+            state.read().unwrap().local_device_code.as_deref(),
+            Some("0000000001")
+        );
         assert!(!state.read().unwrap().refreshing);
         // Unavailable hosts also clear the previously displayed account.
         ipc.stop().await;

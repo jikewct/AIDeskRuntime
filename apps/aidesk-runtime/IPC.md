@@ -90,7 +90,7 @@ Host 每 30 秒独立刷新账号成员关系，恢复会话和心跳不会触�
 每个请求不接受自定义服务地址；先调用 `runtime.info` 核对连接到的 Runtime 配置。
 退出大厅不会停止 Host。Host 重启后请重新打开大厅。
 
-会话保存在原有的系统凭据存储中，按账号服务 origin 隔离。每次账号操作
+Host 默认按数据目录和账号服务 origin 隔离文件会话。`host --session-store keyring` 沿用按 origin 共享的系统凭据。详见[会话存储](README.md#session-storage)。每次账号操作
 检查共享凭据和过期时间。凭据变更、`auth.restore` 和 `auth.me` 会调用服务端验证，账号 API 返回 401 时清除会话。IPC 不返回 access token。
 本机身份与登录账号无关，退出或解绑不会删除私钥。
 

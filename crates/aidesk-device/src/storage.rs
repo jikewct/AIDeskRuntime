@@ -1,5 +1,15 @@
+mod file;
 use crate::Session;
+pub use file::FileSessionStore;
 use std::{collections::HashMap, sync::Mutex};
+
+fn scope_key(scope: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(scope.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -50,16 +60,12 @@ impl SessionStore for MemorySessionStore {
 ))]
 mod native {
     use super::*;
-    use sha2::{Digest, Sha256};
 
     #[derive(Default)]
     pub struct KeyringSessionStore;
 
     fn entry(scope: &str) -> Result<keyring::Entry, StorageError> {
-        let key: String = Sha256::digest(scope.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let key = scope_key(scope);
         keyring::Entry::new("AIDeskRuntime.Auth.v1", &key).map_err(|_| StorageError::Unavailable)
     }
 

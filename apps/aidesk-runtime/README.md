@@ -10,7 +10,8 @@
 
 账号和设备 CLI、远控命令的设备码查询均通过本地 Host API 执行。
 请先在一个终端运行 `adrt host`，再在另一个终端登录、管理设备或执行远控。
-这些业务命令使用同一数据目录下 Host 的账号服务器、代理设置和凭据；
+这些业务命令使用同一数据目录下 Host 的账号服务器、代理设置和凭据。
+默认将登录令牌明文保存在数据目录内，详见[会话存储](#session-storage)。
 `--server`、`--no-proxy` 只配置新启动的 Host，不覆盖已经运行的 Host。
 大厅只连接已运行的 Host。当前需要手动启动 Host，没有自动启动或系统服务。
 Host 未运行时明确报错，不自动启动临时账号服务或生成身份。
@@ -57,10 +58,10 @@ adrt identity
 ```
 
 输出本机 `endpoint_id` 和 `key_path`，不会输出私钥内容。
-默认文件位置为当前用户主目录下的 `~/.aidesk/device.key`（Windows 为 `%USERPROFILE%\.aidesk\device.key`）。
+默认文件位置为当前用户主目录下的 `~/.aidesk/aidesk/device.key`（Windows 为 `%USERPROFILE%\.aidesk\aidesk\device.key`）。
 该位置已有密钥时直接复用，不自动用旧目录中的密钥覆盖。
 
-需要自定义目录时使用 `--data-dir` 或 `AIDESK_DATA_DIR`，命令行参数优先：
+CLI 和脚本按显式目录、`AIDESK_DATA_DIR`、默认目录的顺序选择。支持以 `~/` 开头的目录。修改 `~/.zshrc` 后需重新加载配置或打开新终端。旧身份仍在 `~/.aidesk` 时，可显式指定旧目录继续使用。
 
 ```bash
 adrt --data-dir /absolute/path/aidesk-data identity
@@ -96,7 +97,7 @@ adrt --data-dir /absolute/path/aidesk-data host
 
 先在仓库根目录执行 `cargo build -p aidesk-runtime --features desktop --locked`。脚本使用 `target/debug` 下的桌面版本。启动时先用 `host-status` 验证本地 IPC，已有 Host 则直接复用，否则先启动 Host，等它就绪后再启动大厅。账号服务离线不影响此检查。
 
-两个脚本都使用 `runtime [目录] [start|stop]`，目录在前，操作在后。省略目录时使用 `~/.aidesk`，省略操作时执行 `start`。单独传入 `stop` 会停止默认目录的 Host 与大厅。
+两个脚本都使用 `runtime [目录] [start|stop]`，目录在前，操作在后。省略目录时优先读取 `AIDESK_DATA_DIR`，未设置时使用 `~/.aidesk/aidesk`，省略操作时执行 `start`。单独传入 `stop` 会停止默认目录的 Host 与大厅。
 
 macOS 和 Linux 使用 [Bash 脚本](../../scripts/runtime.sh)。
 
@@ -144,9 +145,9 @@ adrt lobby
 大厅使用 DeviceService 的持久化身份、rc 本地连接状态、连接码和中继配置。
 账号设备目录通过 Runtime IPC 的 `device.directory` 统一入口，调用宿主的
 `DeviceService.list_devices()`，在同一请求内返回账号资料和设备列表。
-大厅使用 host 配置的账号服务器，复用其系统凭据存储中的登录会话。每 15 秒自动刷新，也可在设备页手动刷新。
+大厅使用 host 配置的账号服务器，复用该 Host 的登录会话。每 15 秒自动刷新，也可在设备页手动刷新。
 未登录、会话失效或网络异常时会显示提示，本地节点及本地 rc 设备列表仍可使用。
-在另一个终端执行 `adrt login`／`adrt logout` 后，下次刷新会重新读取共享会话。
+交互终端可直接运行 `adrt login` 并按提示输入用户名和密码，也可用 `adrt login --username alice`。登录或退出后，下次刷新会重新读取共享会话。
 
 云端设备按 `endpoint_id` 与本地设备合并去重：本机在左侧显示账号名称和设备码，账号栏明确显示“本机设备号”，
 其他账号设备即使离线也会显示设备卡片，卡片保留 10 位设备码和账号在线状态。
@@ -420,32 +421,30 @@ adrt shell 0123456789
 `Connecting to ourself is not supported`。rc Node 不支持连接自身；
 同机测试需要使用不同数据目录，分别生成控制端和被控端身份。
 
-先按上文登录账号。在终端一查看控制端身份，记下完整 `endpoint_id`，
-然后启动并保持控制端 host 运行（已运行时无需重复启动）：
+终端一启动控制端，记下 `identity` 返回的 `endpoint_id`。
 
 ```bash
-adrt identity
-adrt host
+adrt --data-dir ~/.aidesk-a identity
+adrt --data-dir ~/.aidesk-a host
 ```
 
-在终端二使用独立目录注册测试被控端，记下返回的新 `device_code`。
-将下面的 `<controller_endpoint_id>` 替换为终端一的 endpoint ID：
+终端二用独立目录启动被控端，替换下面的控制端 ID。
 
 ```bash
-adrt --data-dir ~/.aidesk-test-host bind-device
-adrt --data-dir ~/.aidesk-test-host host --allow <controller_endpoint_id>
+adrt --data-dir ~/.aidesk-b host --allow <controller_endpoint_id>
 ```
 
-在终端三使用控制端默认目录，连接新注册的被控端设备码：
+终端三让两个 Host 分别登录同一测试账号。使用 B 的设备码从 A 发起连接。已有有效会话时可跳过对应的登录命令。
 
 ```bash
-adrt exec <new_device_code> 'ls'
-adrt exec <new_device_code> --shell sh 'ls'
-adrt shell <new_device_code>
+adrt --data-dir ~/.aidesk-a login --username alice
+adrt --data-dir ~/.aidesk-b login --username alice
+adrt --data-dir ~/.aidesk-b device-code
+adrt --data-dir ~/.aidesk-a exec <B_device_code> --shell sh 'ls'
+adrt --data-dir ~/.aidesk-a shell <B_device_code>
 ```
 
-`--shell` 指定解释器，不能写成 `--shell ls`；`ls` 是要执行的命令。
-三个终端应使用同一个账号服务地址；账号会话按服务地址共享，不随数据目录变化。
+`--shell` 指定解释器，`ls` 是要执行的命令。三个终端使用同一个账号服务地址。默认文件模式下，两个数据目录分别保存独立令牌，退出一端不会退出另一端。
 两端仍需有可用的直连或 relay 路径。测试被控端使用独立持久化身份，
 不要把它的密钥复制到控制端目录，否则两者又会变成同一身份。
 
@@ -605,10 +604,30 @@ Host 独立刷新账号成员关系。恢复会话、重启和心跳均不会重
 adrt logout
 ```
 
-会话保存在系统凭据存储中，macOS 使用 Keychain，按服务地址隔离，不保存账号密码。
-同一系统用户的多个终端共享该存储。已有有效会话时，再次 login 会提示
-`A session is already active; log out before switching accounts`，此时可先执行 `adrt me`。
-切换账号需要先 logout。服务端支持多个独立登录会话，退出当前会话不会撤销其他独立会话。
+<a id="session-storage"></a>
+## 会话存储
+
+```bash
+adrt host                       # 默认文件模式
+adrt host --session-store file  # 显式文件模式
+adrt host --session-store keyring
+```
+
+只需在启动 Host 时选择一种模式。脚本新建 Host 默认使用文件，复用已运行的 Host 时沿用原配置。切换模式需要先停止 Host。两种存储互不迁移，也不在读写失败后自动切换。升级后首次使用文件模式需要重新登录，原系统凭据仍保留。
+
+- **文件模式** 在 `<data-dir>/sessions/<SHA-256(server_origin)>.json` 原子写入用户资料、到期时间和明文访问令牌。哈希只用于文件名。请使用当前用户的私有目录，避免共享、同步或提交会话文件。macOS/Linux 目录权限为 0700，文件为 0600，Windows 使用仅限所有者的访问控制。文件模式不访问系统凭据服务。
+- **Keyring 模式** 沿用系统凭据存储。同一系统用户、同一服务地址的不同数据目录共享登录状态。需要系统保护时可选择此模式。
+
+注册只创建账号，登录成功后才保存会话，不保存密码。重启 Host 后自动验证会话。切换账号前先执行 `adrt logout`。正常退出会撤销当前令牌并删除对应会话，网络失败时保留凭据供重试。过期或收到 401 时清理会话。存储数据损坏会返回 `credential_store_error`，可显式退出后重新登录。损坏的会话无法用于服务端撤销，退出只能清理本地记录。
+
+### 双客户端集成测试
+
+使用独立的本机测试账号服务和临时 MySQL 数据库。测试启动两个真实 Host，创建测试账号和设备，重启控制端并执行远程命令。需要非回环 IPv4 地址。测试结束后可销毁测试库。
+
+```bash
+AIDESK_TEST_SERVER_URL=http://127.0.0.1:8080 cargo test --locked -p aidesk-runtime \
+  --features desktop --test remote_flow two_hosts_isolate_file_sessions -- --ignored
+```
 
 ## 服务地址与代理排查
 

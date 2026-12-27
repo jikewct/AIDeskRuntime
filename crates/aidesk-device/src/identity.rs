@@ -26,9 +26,26 @@ pub enum IdentityError {
 }
 
 pub fn default_data_dir() -> Result<PathBuf, IdentityError> {
-    dirs::home_dir()
-        .map(|p| p.join(".aidesk"))
-        .ok_or(IdentityError::DataDirectoryUnavailable)
+    resolve_data_dir(None)
+}
+
+/// Expand a leading home component even when the shell passed a literal tilde.
+pub fn resolve_data_dir(directory: Option<&Path>) -> Result<PathBuf, IdentityError> {
+    let configured = directory
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("AIDESK_DATA_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("~/.aidesk/aidesk"));
+    let path = configured.as_path();
+    match path.strip_prefix("~") {
+        Ok(rest) => Ok(dirs::home_dir()
+            .ok_or(IdentityError::DataDirectoryUnavailable)?
+            .join(rest)),
+        Err(_) => Ok(configured),
+    }
 }
 
 pub struct DeviceIdentity(SecretKey);

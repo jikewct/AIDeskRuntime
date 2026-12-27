@@ -68,6 +68,10 @@ impl From<Error> for ApiError {
             Error::AlreadyAuthenticated => {
                 Self::new("already_authenticated", "Log out before switching accounts")
             }
+            Error::Storage(aidesk_device::StorageError::InvalidData) => Self::new(
+                "credential_store_error",
+                "Invalid stored session. Log out to remove the local session before signing in again",
+            ),
             Error::Storage(_) => Self::new(
                 "credential_store_error",
                 "Cannot access the credential store",

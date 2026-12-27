@@ -142,6 +142,8 @@ flowchart TD
 | `me` → `auth.me` | 无 | `User`，无会话则报错 |
 | `logout` → `auth.logout` | 无 | `()`，JSON 为 null |
 
+Host 默认通过 `FileSessionStore` 按数据目录及账号服务地址隔离会话。`--session-store keyring` 保留旧的跨目录共享行为。两者不相互回退，详见[会话存储](../README.md#session-storage)。
+
 `User` 包含 `id, username, role, status, created_at`。绑定冲突 409 时登录仍成功，UI 可单独重试绑定。401 清理会话，网络失败保留凭据。恢复会话不会重绑。退出不停止心跳或删除密钥。
 
 <a id="device"></a>
@@ -578,7 +580,7 @@ apps/aidesk-runtime/
 | [大厅](../src/lobby.rs)、[目录](../src/lobby/directory.rs)、[桌面桥接](../src/desktop_bridge.rs) | 删除大厅自建节点成功的旧预期。用进程测试验证缺少 Host 和退出行为，私有目录转换与回调保留单测 | 无 Host 不创建身份，关闭大厅后 IPC 仍可用，窗口启动参数原样传递 |
 | [现有 tests](../tests/) | 沿用三个 CLI 文件及默认、desktop 两套构建 | 缺 Host 不创建身份、不提示密码，内部命令隐藏 |
 
-集成测试和命令行均通过 `Host::start(service, allowed)` 启动节点。测试使用内存凭据、临时目录和本机 HTTP，避免触碰真实系统凭据。需要私有访问的单测可放在相应模块的 `tests.rs`。已有 MySQL 测试继续归服务端维护。
+集成测试和命令行均通过 `Host::start(service, allowed)` 启动节点。测试使用内存凭据、临时目录和本机 HTTP，避免触碰真实系统凭据。需要私有访问的单测可放在相应模块的 `tests.rs`。[双 Host 文件会话测试](../tests/remote_flow/file_sessions.rs) 连接独立的本地账号服务和 MySQL，验证跨目录隔离、重启、退出、撤销及远控。
 
 <a id="steps"></a>
 ## 15. 实施顺序与验收

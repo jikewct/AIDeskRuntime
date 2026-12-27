@@ -12,7 +12,8 @@ Runtime 将这份身份转换为 RcService 自己的 `NodeIdentity` 启动配置
 | `DeviceService` | 本机身份、会话恢复、设备注册、自动分页查询、详情、重命名、解绑和独立心跳 |
 | `SessionStore` | 按服务端 origin 隔离会话，可注入存储实现 |
 | `MemorySessionStore` | 进程内会话存储，适合测试或不持久化的宿主 |
-| `KeyringSessionStore` | `native-keyring` feature 启用的系统凭据存储，Runtime 默认使用 |
+| `FileSessionStore` | Runtime 默认使用，按数据目录和服务端 origin 隔离的明文文件 |
+| `KeyringSessionStore` | `native-keyring` feature 启用的系统凭据存储，由 Host 显式选择 |
 | `DeviceIdentity` | 兼容 rc 的原始 32 字节密钥、原子初始化、获取 EndpointId、签署设备挑战 |
 | `LocalDeviceInfo` | 本机 EndpointId 与密钥文件位置，不包含私钥内容 |
 
@@ -59,7 +60,7 @@ cargo run -p aidesk-runtime --locked -- logout
 示例设备码需要替换为注册接口返回的实际数字码。
 
 Runtime 启动时调用 `DeviceService::new(...).await`，首次创建、以后加载本机密钥；`identity` 命令可离线查看身份。
-默认使用当前用户主目录下 `~/.aidesk/device.key`，CLI 支持 `--data-dir` / AIDESK_DATA_DIR。
+默认使用当前用户主目录下 `~/.aidesk/aidesk/device.key`，CLI 支持 `--data-dir` / AIDESK_DATA_DIR。
 库宿主可使用 `DeviceService::with_data_dir(client, store, path).await` 指定目录，测试应使用临时目录。
 `get_device_code()` 使用本机密钥获取设备码，进程内复用，不读取账号凭据。
 `heartbeat()` 在首次使用时自动获取设备码，未登录或解绑后仍可上报。Host 每 30 秒调度一次。
@@ -74,11 +75,9 @@ Runtime Node 通过 `LocalDeviceInfo.key_path` 复用同一身份。
 
 ## 会话与错误处理
 
-macOS 使用 Keychain，Windows 使用系统凭据管理器，Linux 使用 Secret Service。
-Linux 构建需要相应 libdbus 开发依赖，运行需要可用的 D-Bus / Secret Service 会话。
-无头服务器应由宿主注入适合其环境的 SessionStore。
-凭据服务不可用时返回错误，不自动写入明文文件。
-凭据以服务地址为作用域保存，包含 token、过期时间与用户资料，不保存密码或设备私钥。
+`FileSessionStore::new(&data_dir)` 在 `sessions` 子目录按规范化服务地址的 SHA-256 分文件保存会话。令牌为明文，请使用私有数据目录。保存时写临时文件后原子替换，读取失败不会切换到其他存储。损坏的会话可通过显式退出清除本地记录。
+
+`host --session-store keyring` 在 macOS 使用 Keychain，Windows 使用系统凭据管理器，Linux 使用 Secret Service。Linux 构建启用该功能时需要 libdbus 开发依赖，选择 Keyring 模式运行时需要可用的 D-Bus / Secret Service 会话。两种模式都只保存令牌、过期时间与用户资料，不保存密码或设备私钥。详见 [Runtime 会话存储](../../apps/aidesk-runtime/README.md#session-storage)。
 
 恢复会话先检查本地过期时间，再通过 `/auth/me` 验证。账号 API 返回 401 时清理会话；
 普通 API 错误不会清除有效登录。登录前需要先退出已有会话，避免静默切换账号。
@@ -105,7 +104,7 @@ cargo test -p aidesk-server --test device_client_mysql --locked -- --ignored
 HTTP 测试覆盖会话恢复、分页、401 清理、挑战上下文检查、密钥不变、凭据保存失败撤销、
 地址校验、重定向与超时。MySQL 集成测试进一步覆盖真实注册、登录、设备注册与稳定数字码、
 查询、重命名、解绑、跨账号归属、禁用和过期会话。
-自动测试注入 MemorySessionStore，不读写用户系统凭据。
+自动测试使用内存存储或临时数据目录，不读写用户系统凭据。
 第四阶段的 [网页管理后台](../../apps/aidesk-server/ADMIN.md) 已提供用户与设备列表。
 第五阶段已增加 `DeviceService::heartbeat` 和 Runtime `heartbeat` 命令，见 [使用说明](../../deploy/README.md#心跳使用)。
 远程连接授权仍由 rc 管理，账号设备关系不会自动授予控制权限。

@@ -1,4 +1,6 @@
-use aidesk_device::{AuthClient, ClientConfig, DeviceService, KeyringSessionStore};
+use aidesk_device::{
+    AuthClient, ClientConfig, DeviceService, FileSessionStore, KeyringSessionStore, SessionStore,
+};
 use aidesk_runtime::{Host, RuntimeClient};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -26,11 +28,17 @@ struct Cli {
     /// Disable proxy environment variables when starting a host.
     #[arg(long, global = true)]
     no_proxy: bool,
-    /// Local device data directory; defaults to ~/.aidesk.
+    /// Local device data directory; defaults to ~/.aidesk/aidesk.
     #[arg(long, env = "AIDESK_DATA_DIR", global = true)]
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SessionBackend {
+    File,
+    Keyring,
 }
 
 #[derive(Subcommand)]
@@ -40,8 +48,9 @@ enum Command {
         username: String,
     },
     Login {
+        /// Prompt for the username on an interactive terminal if omitted.
         #[arg(long)]
-        username: String,
+        username: Option<String>,
     },
     Me,
     Logout,
@@ -50,6 +59,9 @@ enum Command {
     Identity,
     /// Run the communication node in the foreground (no login required).
     Host {
+        /// Store sessions as plaintext under data-dir or use the OS keyring.
+        #[arg(long, value_enum, default_value = "file")]
+        session_store: SessionBackend,
         /// Persistently authorize this controller endpoint ID (repeatable).
         #[arg(long)]
         allow: Vec<String>,
@@ -142,19 +154,26 @@ fn main() -> Result<()> {
         }
         Command::Remote(command) => exit_command(command.run(cli.data_dir.as_deref(), runtime)),
         Command::HostStop => runtime.block_on(stop_host(cli.data_dir)),
-        Command::Host { allow } => {
-            let run =
-                move || runtime.block_on(run_host(cli.server, cli.no_proxy, cli.data_dir, allow));
+        Command::Host {
+            allow,
+            session_store,
+        } => {
+            let run = move || {
+                runtime.block_on(run_host(
+                    cli.server,
+                    cli.no_proxy,
+                    cli.data_dir,
+                    allow,
+                    session_store,
+                ))
+            };
             #[cfg(feature = "desktop")]
             return aidesk_rc::host_process(run);
             #[cfg(not(feature = "desktop"))]
             run()
         }
         Command::Identity => {
-            let dir = match cli.data_dir {
-                Some(dir) => dir,
-                None => aidesk_device::default_data_dir()?,
-            };
+            let dir = aidesk_device::resolve_data_dir(cli.data_dir.as_deref())?;
             let key_path = std::path::absolute(dir.join("device.key"))?;
             let identity = aidesk_device::DeviceIdentity::load_or_create(&key_path)?;
             print_json(aidesk_device::LocalDeviceInfo {
@@ -178,15 +197,17 @@ async fn run_host(
     no_proxy: bool,
     data_dir: Option<PathBuf>,
     allow: Vec<String>,
+    session_store: SessionBackend,
 ) -> Result<()> {
     let mut config = ClientConfig::new(server);
     config.use_proxy_env = !no_proxy;
     let client = AuthClient::new(config)?;
-    let store = Arc::new(KeyringSessionStore);
-    let service = match data_dir {
-        Some(dir) => DeviceService::with_data_dir(client, store, dir).await?,
-        None => DeviceService::new(client, store).await?,
+    let dir = aidesk_device::resolve_data_dir(data_dir.as_deref())?;
+    let store: Arc<dyn SessionStore> = match session_store {
+        SessionBackend::File => Arc::new(FileSessionStore::new(&dir)),
+        SessionBackend::Keyring => Arc::new(KeyringSessionStore),
     };
+    let service = DeviceService::with_data_dir(client, store, dir).await?;
     let shutdown = host_shutdown_signal()?;
     let host = Host::start(service, &allow).await?;
     eprintln!("AIDesk host ready: {} (Ctrl-C to stop)", host.endpoint_id());
@@ -199,10 +220,7 @@ async fn run_host(
 }
 
 async fn stop_host(data_dir: Option<PathBuf>) -> Result<()> {
-    let dir = match data_dir {
-        Some(dir) => dir,
-        None => aidesk_device::default_data_dir()?,
-    };
+    let dir = aidesk_device::resolve_data_dir(data_dir.as_deref())?;
     let descriptor = dir.join("node-ipc.json");
     if !descriptor.try_exists()? {
         return Ok(());
@@ -240,16 +258,30 @@ fn node_locked(path: &std::path::Path) -> Result<bool> {
 
 async fn run_account(cli: Cli) -> Result<()> {
     let host = RuntimeClient::connect(cli.data_dir.as_deref()).await?;
-    let registering = matches!(&cli.command, Command::RegisterAccount { .. });
+    let password = || {
+        eprintln!("Account server (Host): {}", host.server_origin());
+        rpassword::prompt_password("Account password (12-128 characters): ")
+    };
     match cli.command {
-        Command::RegisterAccount { username } | Command::Login { username } => {
-            eprintln!("Account server (Host): {}", host.server_origin());
-            let password = rpassword::prompt_password("Account password (12-128 characters): ")?;
-            if registering {
-                print_json(host.register(&username, &password).await?)
-            } else {
-                print_json(host.login(&username, &password).await?)
-            }
+        Command::RegisterAccount { username } => {
+            print_json(host.register(&username, &password()?).await?)
+        }
+        Command::Login { username } => {
+            use std::io::{IsTerminal, Write};
+            let username = match username {
+                Some(name) => name,
+                None => {
+                    let input = std::io::stdin();
+                    anyhow::ensure!(input.is_terminal(), "provide --username to log in");
+                    eprint!("Username: ");
+                    std::io::stderr().flush()?;
+                    let mut line = String::new();
+                    input.read_line(&mut line)?;
+                    line.trim().to_owned()
+                }
+            };
+            anyhow::ensure!(!username.trim().is_empty(), "username is required");
+            print_json(host.login(&username, &password()?).await?)
         }
         Command::Logout => host.logout().await,
         Command::Status => print_json(host.status().await?),

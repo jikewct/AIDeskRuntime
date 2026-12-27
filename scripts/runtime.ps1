@@ -2,7 +2,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateNotNullOrEmpty()]
-    [string]$DataDir = (Join-Path $HOME '.aidesk'),
+    [string]$DataDir,
     [Parameter(Position = 1)]
     [ValidateSet('start', 'stop')]
     [string]$Action = 'start'
@@ -14,8 +14,12 @@ if ($DataDir -in 'start', 'stop') {
         throw 'Usage: runtime.ps1 [directory] [start|stop]'
     }
     $Action = $DataDir
-    $DataDir = Join-Path $HOME '.aidesk'
+    $DataDir = $null
 }
+if (!$DataDir) { $DataDir = $env:AIDESK_DATA_DIR }
+if (!$DataDir) { $DataDir = Join-Path $HOME '.aidesk\aidesk' }
+if ($DataDir -eq '~') { $DataDir = $HOME }
+elseif ($DataDir -match '^~[\\/]') { $DataDir = Join-Path $HOME $DataDir.Substring(2) }
 $bin = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\debug\aidesk-runtime.exe'))
 $build = 'Build first: cargo build -p aidesk-runtime --features desktop --locked'
 if (!(Test-Path -LiteralPath $bin -PathType Leaf)) { throw $build }

@@ -45,6 +45,7 @@ fn business_commands_require_host_without_initializing_identity_or_prompting_for
     let data_dir = dir.path().join("not-created");
     for arguments in [
         vec!["host-status"],
+        vec!["login"],
         vec!["login", "--username", "alice"],
         vec!["register-account", "--username", "alice"],
         vec!["logout"],

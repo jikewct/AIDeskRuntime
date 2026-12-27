@@ -537,3 +537,6 @@ async fn shell_restores_terminal_after_exit_and_disconnect() -> Result<()> {
     ensure!(line.trim() == "restored");
     Ok(())
 }
+
+#[path = "remote_flow/file_sessions.rs"]
+mod file_sessions;
